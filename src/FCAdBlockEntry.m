@@ -1,5 +1,5 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v57（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v58（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
 //  v52 相对 v51（老大原话：「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app
 //  的框架写死；另外把通过网络接口抓包的功能进行加强…可以对数据进行重写、请求拦截等各种操作」）
@@ -4541,7 +4541,7 @@ static void FCAppendHeightOwnerDiag(void) {
 
 // 异步收集：原生视图树 + 每个 WKWebView 的 DOM 摘要，全部写进诊断文本框
 static void FCFillDiagnose(void) {
-    FCAppendDiagText(@"===== FC 页面诊断 v57 =====");
+    FCAppendDiagText(@"===== FC 页面诊断 v58 =====");
     FCAppendDiagText([NSString stringWithFormat:@"顶层VC: %@", NSStringFromClass([FCHostTopVC() class]) ?: @"-"]);
     NSArray<NSString *> *diagUserRules = FCUserRules();
     FCAppendDiagText([NSString stringWithFormat:@"用户规则 %lu 条 / 内置命中 %lu / 被挡节点 %lu（累计动作 %lu 轮）%@",
@@ -5038,7 +5038,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv57%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv58%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5050,7 +5050,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv57 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv58 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5061,7 +5061,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v57"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v58"
                               message:@"选择操作" preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5225,6 +5225,111 @@ static void FCSwizzleOwnMethods(NSString *clsName, NSArray<NSString *> *sels) {
             break;
         }
         free(list);
+    }
+}
+
+// v58：淘宝专用广告位 hook（参考第三方淘宝去广告插件的 5 个方法）。
+// 这 4 个方法带参数或返回整型，不能走上面的零参通道，单独验签后接管；
+// 暂停 / 点选冻结时一律放行原实现，保证能看清原始页面。
+static IMP gFCOrigTBLiveSetFrame = nil;
+static IMP gFCOrigTBCanvasInsertLayer = nil;
+static IMP gFCOrigTBRecmdLoad = nil;
+static IMP gFCOrigTBSettingSections = nil;
+
+static Method FCOwnMethod(Class c, NSString *name);   // 定义在下方
+
+static void FCHookTBLiveSetFrame(id self, SEL _cmd, CGRect frame) {
+    if (gFCPaused || gFCPickFreeze) {
+        if (gFCOrigTBLiveSetFrame)
+            ((void (*)(id, SEL, CGRect))gFCOrigTBLiveSetFrame)(self, _cmd, frame);
+        return;
+    }
+    // 不调原实现：frame 永远保持 CGRectZero，直播浮层不可见也不接收点击
+}
+
+static void FCHookTBCanvasInsertLayer(id self, SEL _cmd, id layer, NSUInteger idx) {
+    if (gFCPaused || gFCPickFreeze) {
+        if (gFCOrigTBCanvasInsertLayer)
+            ((void (*)(id, SEL, id, NSUInteger))gFCOrigTBCanvasInsertLayer)(self, _cmd, layer, idx);
+        return;
+    }
+    // 不插入广告画布图层
+}
+
+static void FCHookTBRecmdLoad(id self, SEL _cmd, id repo) {
+    if (gFCPaused || gFCPickFreeze) {
+        if (gFCOrigTBRecmdLoad)
+            ((void (*)(id, SEL, id))gFCOrigTBRecmdLoad)(self, _cmd, repo);
+        return;
+    }
+    // 不加载推荐流内容
+}
+
+static NSInteger FCHookTBSettingSections(id self, SEL _cmd, id tv) {
+    NSInteger n = 0;
+    if (gFCOrigTBSettingSections)
+        n = ((NSInteger (*)(id, SEL, id))gFCOrigTBSettingSections)(self, _cmd, tv);
+    if (gFCPaused || gFCPickFreeze) return n;
+    // 只做上限裁剪，绝不把 1 组硬撑成 2 组（越界会崩）；原实现本来 <=2 时原样返回
+    return n > 2 ? 2 : n;
+}
+
+// 验签：按 (参数个数, 返回类型, 各参数类型) 精确匹配，不匹配宁可不 hook
+static BOOL FCSigMatches(Method m, NSUInteger argc, char ret, const char *argTypes) {
+    if (!m) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc) return NO;
+    NSMethodSignature *sig = nil;
+    @try { sig = [NSMethodSignature signatureWithObjCTypes:enc]; }
+    @catch (NSException *e) { sig = nil; }
+    if (!sig || sig.numberOfArguments != argc) return NO;
+    if ([sig methodReturnType][0] != ret) return NO;
+    for (NSUInteger i = 2; i < argc; i++) {
+        const char *t = [sig getArgumentTypeAtIndex:i];
+        if (!t || t[0] != argTypes[i - 2]) return NO;
+    }
+    return YES;
+}
+
+static void FCInstallTaobaoAdHooks(void) {
+    Class live = NSClassFromString(@"TBMyTaoLiveView");
+    if (live) {
+        Method own = FCOwnMethod(live, @"setFrame:");
+        Method base = own ?: class_getInstanceMethod(live, @selector(setFrame:));
+        if (FCSigMatches(base, 3, 'v', "{")) {
+            gFCOrigTBLiveSetFrame = method_getImplementation(base);
+            if (own) method_setImplementation(own, (IMP)FCHookTBLiveSetFrame);
+            else class_addMethod(live, @selector(setFrame:), (IMP)FCHookTBLiveSetFrame,
+                                 method_getTypeEncoding(base));
+            FCLog(@"v58 淘宝 hook -[TBMyTaoLiveView setFrame:]");
+        }
+    }
+    Class canvas = NSClassFromString(@"TBLMCanvas");
+    if (canvas) {
+        Method m = FCOwnMethod(canvas, @"insertLayer:atIndex:");
+        if (FCSigMatches(m, 4, 'v', "@Q")) {
+            gFCOrigTBCanvasInsertLayer = method_getImplementation(m);
+            method_setImplementation(m, (IMP)FCHookTBCanvasInsertLayer);
+            FCLog(@"v58 淘宝 hook -[TBLMCanvas insertLayer:atIndex:]");
+        }
+    }
+    Class recmd = NSClassFromString(@"TBRecmdFlowContentView");
+    if (recmd) {
+        Method m = FCOwnMethod(recmd, @"loadViewWithDataRepo:");
+        if (FCSigMatches(m, 3, 'v', "@")) {
+            gFCOrigTBRecmdLoad = method_getImplementation(m);
+            method_setImplementation(m, (IMP)FCHookTBRecmdLoad);
+            FCLog(@"v58 淘宝 hook -[TBRecmdFlowContentView loadViewWithDataRepo:]");
+        }
+    }
+    Class setting = NSClassFromString(@"TBMySetting4Ver2ViewController");
+    if (setting) {
+        Method m = FCOwnMethod(setting, @"numberOfSectionsInTableView:");
+        if (FCSigMatches(m, 3, 'q', "@") || FCSigMatches(m, 3, 'Q', "@")) {
+            gFCOrigTBSettingSections = method_getImplementation(m);
+            method_setImplementation(m, (IMP)FCHookTBSettingSections);
+            FCLog(@"v58 淘宝 hook -[TBMySetting4Ver2ViewController numberOfSectionsInTableView:]");
+        }
     }
 }
 
@@ -5519,8 +5624,11 @@ static void FCInstallDeepHooks(void) {
         @[@"TBCashRewardService",         @[@"show",@"load",@"requestReward"]],
         @[@"MunionAdRequestMiddleware",   @[@"request",@"load",@"start"]],
         @[@"AKTsAlimamaAdAbility",        @[@"show",@"load",@"request"]],
+        // v58：淘宝广告位（参考第三方淘宝去广告插件）
+        @[@"MPMCMessageCenterViewController", @[@"_syncABGray"]],
     ];
     for (NSArray *row in table) FCSwizzleOwnMethods(row[0], row[1]);
+    FCInstallTaobaoAdHooks();   // v58：淘宝 4 个带参/整型返回的广告位 hook
     FCInstallProbeHooks();   // v28：源头参数取证（只旁听、不改行为）
 }
 #endif
@@ -5530,7 +5638,7 @@ static void FCInstallDeepHooks(void) {
 __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
-        FCLog(@"v57 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v58 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面

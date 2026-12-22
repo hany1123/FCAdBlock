@@ -1,5 +1,5 @@
 //
-//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v57）
+//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v58）
 //  设计说明见 FCNet.h 顶部注释。
 //
 //  几条硬约束（都是真机上踩过的）：
@@ -366,14 +366,50 @@ NSString *FCNetRuleExplain(NSDictionary *rule) {
             [parts componentsJoinedByString:@" "], tail];
 }
 
+// v58：淘宝内置开屏拦截（参考两个第三方淘宝去广告 dylib 的 URL 特征）。
+// 只在淘宝/天猫进程生效，且受「内置规则」总开关控制；不进用户规则表，避免被误删。
+// 用 block 而不是 about:blank：请求直接失败 → 开屏加载器走「无广告」分支，
+// 不依赖业务类名，淘宝改版也不容易失效。
+static NSArray<NSDictionary *> *FCNetBuiltinRules(void) {
+    static NSArray<NSDictionary *> *rules = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        rules = @[
+            @{ @"name": @"淘宝开屏(tao_splash)", @"method": @"*", @"enabled": @YES,
+               @"url": @"tao_splash", @"block": @YES },
+            @{ @"name": @"淘宝开屏(云视频查询)", @"method": @"*", @"enabled": @YES,
+               @"url": @"guide-acs\\.m\\.taobao\\.com/gw/mtop\\.taobao\\.cloudvideo\\.video\\.query",
+               @"block": @YES },
+            @{ @"name": @"淘宝开屏(首页开屏接口)", @"method": @"*", @"enabled": @YES,
+               @"url": @"guide-acs\\.m\\.taobao\\.com/gw/mtop\\.taobao\\.wireless\\.home\\.splash\\.awesome\\.get",
+               @"block": @YES },
+        ];
+    });
+    return rules;
+}
+
+static BOOL FCNetBuiltinRulesActive(void) {
+    static BOOL taobao = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *bid = [[[NSBundle mainBundle] bundleIdentifier] lowercaseString] ?: @"";
+        taobao = [bid containsString:@"taobao"] || [bid containsString:@"tmall"];
+    });
+    if (!taobao) return NO;
+    return ![[NSUserDefaults standardUserDefaults] boolForKey:@"FCAdBlockBuiltinOff_v1"];
+}
+
 // v57：收集**所有**命中的启用规则（按用户规则顺序）。旧实现命中第一条就返回，
 // 而自动分析会给同一接口生成多条规则（如多个广告开关），导致只有第一条生效。
+// v58：淘宝进程额外并入内置开屏规则。
 static NSArray<NSDictionary *> *FCNetRulesForRequest(NSURLRequest *req) {
     if (!req.URL) return @[];
     NSString *urlStr = req.URL.absoluteString;
     NSString *method = req.HTTPMethod.length ? req.HTTPMethod.uppercaseString : @"GET";
+    NSMutableArray<NSDictionary *> *all = [NSMutableArray arrayWithArray:FCNetLoadRules()];
+    if (FCNetBuiltinRulesActive()) [all addObjectsFromArray:FCNetBuiltinRules()];
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
-    for (NSDictionary *r in FCNetLoadRules()) {
+    for (NSDictionary *r in all) {
         if (![r isKindOfClass:[NSDictionary class]]) continue;
         if ([r[@"enabled"] isKindOfClass:[NSNumber class]] && ![r[@"enabled"] boolValue]) continue;
         NSString *rm = [r[@"method"] isKindOfClass:[NSString class]] ? r[@"method"] : nil;
