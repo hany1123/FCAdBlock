@@ -1345,6 +1345,8 @@ static NSArray<NSString *> *FCBuiltinAdKeys(void) {
         @"领福利", @"立省30", @"顺丰专享券包",
         // v60：真机反馈的底部浮层 banner「免费领立减金，最高可领6.40元」
         @"立减金", @"最高可领", @"立减可抵扣",
+        // v60：真机首页「生活服务」促销卡（双旦狂欢季 / 44.9元洗3双）
+        @"狂欢季", @"洗3双", @"衣鞋焕新",
     ]; });
     if (FCPackForCurrentApp() != FCPackFengchao) return @[];
     return keys;
@@ -1561,14 +1563,16 @@ static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash, BOOL all
             [s removeFromSuperview]; if (isSplash) gFCSplashHits++;
         }
     }
-    // v60：仍然没关掉（关闭按钮是手势实现 / 浮层在 root 内）→ 直接隐藏大浮层
-    UIView *ov = FCFindSplashOverlay(root, sw);
-    if (ov) {
-        ov.hidden = YES;
-        if (!gFCOverlayHidden) gFCOverlayHidden = [NSHashTable weakObjectsHashTable];
-        [gFCOverlayHidden addObject:ov];
-        if (isSplash) gFCSplashHits++;
-        FCLog(@"v60 兜底隐藏浮层：%@", NSStringFromClass([ov class]));
+    // v60：开屏仍然没关掉（关闭按钮是手势实现 / 浮层在 root 内）→ 直接隐藏大浮层
+    if (isSplash) {
+        UIView *ov = FCFindSplashOverlay(root, sw);
+        if (ov) {
+            ov.hidden = YES;
+            if (!gFCOverlayHidden) gFCOverlayHidden = [NSHashTable weakObjectsHashTable];
+            [gFCOverlayHidden addObject:ov];
+            gFCSplashHits++;
+            FCLog(@"v60 兜底隐藏浮层：%@", NSStringFromClass([ov class]));
+        }
     }
 }
 
