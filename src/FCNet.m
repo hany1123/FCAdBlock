@@ -1,5 +1,5 @@
 //
-//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v59）
+//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v60）
 //  设计说明见 FCNet.h 顶部注释。
 //
 //  几条硬约束（都是真机上踩过的）：
@@ -1140,7 +1140,7 @@ static NSString *FCNetShareHTML(void) {
            "th{background:#fafafa;position:sticky;top:44px}tr.r{cursor:pointer}tr.r:hover{background:#f0f7ff}.hot{color:#c22;font-weight:600}.m{color:#666}"
            "pre{white-space:pre-wrap;word-break:break-all;margin:0;font:11px/1.5 ui-monospace,monospace;background:#fafafa;padding:8px;border-radius:6px}"
            "#d{padding:10px 14px}#d pre{margin:6px 0 12px}</style></head><body>"
-           "<header><b>FCAdBlock v59 抓包</b><input id=q placeholder=\"过滤 域名/路径/方法\"><button onclick=\"load()\">刷新</button>"
+           "<header><b>FCAdBlock v60 抓包</b><input id=q placeholder=\"过滤 域名/路径/方法\"><button onclick=\"load()\">刷新</button>"
            "<button onclick=\"location.href='/export?token='+T\">下载JSONL</button><span id=s></span></header>"
            "<div id=d></div><table id=t><thead><tr><th>#</th><th>方法</th><th>地址</th><th>状态</th><th>大小</th><th>备注</th></tr></thead><tbody id=b></tbody></table>"
            "<script>var T=new URLSearchParams(location.search).get('token')||'';var R=[];"
@@ -1240,7 +1240,7 @@ static void FCNetShareHandle(int fd) {
                        "Content-Disposition: attachment; filename=\"fcnet.jsonl\"");
     } else if ([path isEqualToString:@"/info"]) {
         NSDictionary *info = @{
-            @"app": @"FCAdBlock", @"version": @"v59",
+            @"app": @"FCAdBlock", @"version": @"v60",
             @"bundle": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
             @"records": @(FCNetRecordCount()),
             @"port": @(kFCNetSharePort),

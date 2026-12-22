@@ -1,5 +1,5 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v59（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v60（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
 //  v52 相对 v51（老大原话：「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app
 //  的框架写死；另外把通过网络接口抓包的功能进行加强…可以对数据进行重写、请求拦截等各种操作」）
@@ -571,6 +571,7 @@ static void FCPickModeExit(void);
 static void FCShowDiagnose(void);   // v14：页面结构诊断面板
 static void FCAppendDiagText(NSString *s);
 static UIView *FCCardShellForHide(UIView *hit);   // v25：隐藏时找整块卡片外壳
+static UIView *FCCardContainerFrom(UIView *hit);  // v60：内置文案命中时找整块卡片
 static void FCRemoveEmptyShellIfNeeded(UIView *removedFrom, NSString *rule);  // v26：空壳父容器清理
 static void FCZeroSourceRoot(UIView *root, NSString *tpl);   // v34：源头模板压0
 static void FCZeroSourceRootIfBlocked(UIView *v);            // v34：扫描阶段判定+压0
@@ -904,7 +905,8 @@ static NSString *FCBuildInjectionJS(void) {
 
 #pragma mark - 运行计数
 
-static NSUInteger gFCWindows = 0, gFCEvidences = 0, gFCSplashHits = 0;
+static NSUInteger gFCWindows = 0, gFCEvidences = 0, gFCSplashHits = 0, gFCPopupHits = 0;
+static NSHashTable *gFCOverlayHidden = nil;   // v60：自动关闭时隐藏的浮层（暂停/点选时恢复）
 static NSUInteger gFCOpEvidence = 0, gFCWebViewFound = 0, gFCH5Hits = 0;
 static NSUInteger gFCNativeHits = 0;
 static NSUInteger gFCBuiltinHits = 0;   // v11：内置运营广告规则命中数（区别于用户点选规则）
@@ -1273,6 +1275,31 @@ static BOOL FCTextsAreSplash(NSArray<NSString *> *texts) {
     return NO;
 }
 
+// v60：全屏促销弹窗文案判定（如拼多多「冬至优惠券会场 / 开心进入」）。
+// 只在「浮层」上调用（见 FCTryCloseOverlay），不扫整页，避免误伤正常首页。
+static BOOL FCTextsArePromoPopup(NSArray<NSString *> *texts) {
+    if (!texts.count || texts.count > 60) return NO;
+    static NSArray<NSString *> *promo = nil;
+    static NSArray<NSString *> *cta = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        promo = @[@"会场", @"优惠券", @"立减金", @"补贴", @"狂欢", @"秒杀", @"红包", @"抽奖",
+                  @"福利", @"限时", @"特惠", @"领券", @"大促", @"专场", @"红包雨", @"惊喜",
+                  @"折扣", @"特价", @"低至", @"券"];
+        cta = @[@"开心进入", @"立即领取", @"立即参与", @"立即抢", @"立即购买", @"去看看",
+                @"进入会场", @"去逛逛", @"立即体验", @"查看详情", @"跳转详情", @"立即查看",
+                @"领取", @"抢购", @"进入"];
+    });
+    BOOL promoHit = NO, ctaHit = NO;
+    for (NSString *raw in texts) {
+        NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!s.length) continue;
+        for (NSString *k in promo) if ([s containsString:k]) { promoHit = YES; break; }
+        for (NSString *k in cta) if ([s containsString:k]) { ctaHit = YES; break; }
+    }
+    return promoHit && ctaHit;
+}
+
 // ===== v52：内置规则包——按 BundleID 自动挂载 =====
 // 老大要求「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app 的框架写死」。
 // 做法：丰巢的词表/类名、淘宝的 DX 模板身份，各自挂在对应的包里；
@@ -1316,6 +1343,8 @@ static NSArray<NSString *> *FCBuiltinAdKeys(void) {
         @"换季洗羽绒", @"换季洗", @"洗护券", @"5元立减券",
         @"69.9元", @"马上抢", @"立即抢购", @"9.9洗衣",
         @"领福利", @"立省30", @"顺丰专享券包",
+        // v60：真机反馈的底部浮层 banner「免费领立减金，最高可领6.40元」
+        @"立减金", @"最高可领", @"立减可抵扣",
     ]; });
     if (FCPackForCurrentApp() != FCPackFengchao) return @[];
     return keys;
@@ -1440,27 +1469,68 @@ static UIControl *FCFindCloseControl(UIView *root, CGFloat screenW, BOOL allowGe
     if (!root) return nil;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
     UIControl *topRight = nil; NSUInteger idx = 0;
-    while (idx < queue.count && idx < 360) {
+    while (idx < queue.count && idx < 420) {
         UIView *v = queue[idx++];
         if (v.tag == 9527 || v.tag == 9528) continue;
+        NSString *cls = NSStringFromClass([v class]);
+        BOOL inBar = ([cls rangeOfString:@"NavigationBar"].location != NSNotFound ||
+                      [cls rangeOfString:@"TabBar"].location != NSNotFound);
+        NSString *t = @"";
+        if ([v isKindOfClass:[UIButton class]]) t = ((UIButton *)v).currentTitle ?: @"";
+        else if ([v isKindOfClass:[UILabel class]]) t = ((UILabel *)v).text ?: @"";
+        NSString *both = [NSString stringWithFormat:@"%@ %@", t, v.accessibilityLabel ?: @""];
+        NSString *low = both.lowercaseString;
+        BOOL named = !inBar && ([low containsString:@"关闭"] || [low containsString:@"跳过"] ||
+                                [low containsString:@"close"] || [low containsString:@"skip"] ||
+                                [both containsString:@"×"] || [both containsString:@"✕"] ||
+                                [both containsString:@"✖"]);
+        if (named) {
+            // v60：关闭/跳过可能是「UILabel + 点击手势」，向上找 5 层内的 UIControl
+            UIView *a = v; int g = 0;
+            while (a && g++ < 5) {
+                if ([a isKindOfClass:[UIControl class]]) {
+                    UIControl *ac = (UIControl *)a;
+                    if (ac.enabled && !ac.hidden) return ac;
+                    break;
+                }
+                a = a.superview;
+            }
+        }
         if ([v isKindOfClass:[UIControl class]]) {
             UIControl *c = (UIControl *)v;
-            NSString *t = [c isKindOfClass:[UIButton class]] ? ((UIButton *)c).currentTitle : nil;
-            NSString *both = [NSString stringWithFormat:@"%@ %@", t ?: @"", c.accessibilityLabel ?: @""];
-            NSString *low = both.lowercaseString;
-            if ([low containsString:@"关闭"] || [low containsString:@"跳过"] ||
-                [low containsString:@"close"] || [low containsString:@"skip"] ||
-                [both containsString:@"×"] || [both containsString:@"✕"]) return c;
-            if (allowGeometry && !topRight && c.enabled && !c.hidden) {
+            if (allowGeometry && !topRight && c.enabled && !c.hidden && !inBar) {
                 CGRect r = [c convertRect:c.bounds toView:nil];
-                if (r.origin.x > screenW - 150 && r.origin.y < 160 &&
-                    r.size.width >= 12 && r.size.width <= 80 &&
-                    r.size.height >= 12 && r.size.height <= 80) topRight = c;
+                if (r.origin.x > screenW - 170 && r.origin.y > 20 && r.origin.y < 220 &&
+                    r.size.width >= 12 && r.size.width <= 110 &&
+                    r.size.height >= 12 && r.size.height <= 110) topRight = c;
             }
         }
         for (UIView *s in v.subviews) [queue addObject:s];
     }
     return topRight;
+}
+
+// v60：没有可点关闭控件时的兜底——找到包含开屏/弹窗文案的大浮层并隐藏（可逆）
+static UIView *FCFindSplashOverlay(UIView *root, CGFloat sw) {
+    if (!root) return nil;
+    CGFloat sh = [UIScreen mainScreen].bounds.size.height;
+    UIView *best = nil;
+    NSMutableArray *q = [NSMutableArray arrayWithObject:root];
+    NSUInteger idx = 0;
+    while (idx < q.count && idx < 400) {
+        UIView *v = q[idx++];
+        if (v.hidden || v.alpha < 0.05 || v.tag == 9527 || v.tag == 9528) continue;
+        NSString *cls = NSStringFromClass([v class]);
+        if ([cls rangeOfString:@"NavigationBar"].location != NSNotFound ||
+            [cls rangeOfString:@"TabBar"].location != NSNotFound) continue;
+        CGRect r = [v convertRect:v.bounds toView:nil];
+        if (r.size.width >= sw * 0.55 && r.size.height >= sh * 0.40) {
+            NSArray *t = FCTextsOf(v);
+            if (t.count <= 60 && (FCTextsAreSplash(t) || FCTextsArePromoPopup(t))) best = v;
+        }
+        for (UIView *s in v.subviews) [q addObject:s];
+    }
+    return best;
 }
 
 static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash, BOOL allowGeometry) {
@@ -1490,6 +1560,15 @@ static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash, BOOL all
         if (FCClassIsAd(sc) || FCTextsAreAd(st) || FCTextsAreSplash(st)) {
             [s removeFromSuperview]; if (isSplash) gFCSplashHits++;
         }
+    }
+    // v60：仍然没关掉（关闭按钮是手势实现 / 浮层在 root 内）→ 直接隐藏大浮层
+    UIView *ov = FCFindSplashOverlay(root, sw);
+    if (ov) {
+        ov.hidden = YES;
+        if (!gFCOverlayHidden) gFCOverlayHidden = [NSHashTable weakObjectsHashTable];
+        [gFCOverlayHidden addObject:ov];
+        if (isSplash) gFCSplashHits++;
+        FCLog(@"v60 兜底隐藏浮层：%@", NSStringFromClass([ov class]));
     }
 }
 
@@ -1777,6 +1856,108 @@ static NSHashTable *gFCPickHidden = nil;
 // v42：点选冻结——进点选先把自己所有的拦截临时还原，页面回到原始状态。
 // 不冻结的话「想选的广告早被自己压成0了」，那一片是空白，怎么点都只能点到外层容器。
 static BOOL gFCPickFreeze = NO;
+
+// ===== v60：全屏开屏 / 促销弹窗自动关闭（不限 App）=====
+// 真机反馈：拼多多「冬至优惠券会场 / 开心进入」弹窗、丰巢闲鱼开屏都没拦住。
+// 做法：只在右上角区域 hitTest 找「关闭/跳过/×/close」或小按钮，再确认它属于一个
+// 覆盖 ≥55% 屏、且不在 rootView 内的浮层；浮层文案命中开屏或促销弹窗特征才动手。
+// 这样不会把首页右上角的搜索/相机按钮误当成关闭键。
+static NSMapTable *gFCOverlayTries = nil;
+
+static BOOL FCCloseCandidateView(UIView *v) {
+    if (!v || v.hidden || v.alpha < 0.05) return NO;
+    NSString *cls = NSStringFromClass([v class]);
+    if ([cls rangeOfString:@"NavigationBar"].location != NSNotFound ||
+        [cls rangeOfString:@"TabBar"].location != NSNotFound) return NO;
+    NSString *txt = @"";
+    if ([v isKindOfClass:[UIButton class]]) txt = ((UIButton *)v).currentTitle ?: @"";
+    else if ([v isKindOfClass:[UILabel class]]) txt = ((UILabel *)v).text ?: @"";
+    NSString *all = [NSString stringWithFormat:@"%@ %@", txt, v.accessibilityLabel ?: @""];
+    if ([all rangeOfString:@"关闭"].location != NSNotFound ||
+        [all rangeOfString:@"跳过"].location != NSNotFound ||
+        [all rangeOfString:@"×"].location != NSNotFound ||
+        [all rangeOfString:@"✕"].location != NSNotFound ||
+        [all rangeOfString:@"✖"].location != NSNotFound ||
+        [all.lowercaseString rangeOfString:@"close"].location != NSNotFound ||
+        [all.lowercaseString rangeOfString:@"skip"].location != NSNotFound) return YES;
+    if ([v isKindOfClass:[UIControl class]]) {
+        CGRect r = [v convertRect:v.bounds toView:nil];
+        CGFloat sw = [UIScreen mainScreen].bounds.size.width;
+        if (r.origin.x > sw * 0.60 && r.origin.y > 24 && r.origin.y < 340 &&
+            r.size.width >= 14 && r.size.width <= 110 &&
+            r.size.height >= 14 && r.size.height <= 110) return YES;
+    }
+    return NO;
+}
+
+static void FCTriggerOverlayClose(UIView *closeView, UIView *overlay) {
+    UIView *cur = closeView; int g = 0;
+    while (cur && g++ < 5) {
+        if ([cur isKindOfClass:[UIControl class]]) {
+            UIControl *c = (UIControl *)cur;
+            if (c.enabled && !c.hidden) {
+                [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+                return;
+            }
+        }
+        cur = cur.superview;
+    }
+    if ([closeView respondsToSelector:@selector(accessibilityActivate)] &&
+        [closeView accessibilityActivate]) return;
+    // 手势关闭按钮：无法安全触发时直接隐藏浮层（暂停/点选时恢复）
+    overlay.hidden = YES;
+    if (!gFCOverlayHidden) gFCOverlayHidden = [NSHashTable weakObjectsHashTable];
+    [gFCOverlayHidden addObject:overlay];
+}
+
+static void FCTryCloseOverlay(UIWindow *w) {
+    if (!w || w.hidden || w.alpha < 0.01) return;
+    if (gFCPaused || gFCPickFreeze) return;
+    CGFloat sw = [UIScreen mainScreen].bounds.size.width;
+    CGFloat sh = w.bounds.size.height;
+    UIView *rootView = w.rootViewController.view;
+    NSMutableArray<UIView *> *seen = [NSMutableArray array];
+    for (CGFloat y = 48; y <= 340; y += 26) {
+        for (CGFloat x = sw - 20; x >= MAX(20, sw - 200); x -= 26) {
+            UIView *h = [w hitTest:CGPointMake(x, y) withEvent:nil];
+            if (!h || [seen containsObject:h]) continue;
+            [seen addObject:h];
+            UIView *closeView = nil, *cur = h;
+            int g = 0;
+            while (cur && cur != w && g++ < 7) {
+                if (FCCloseCandidateView(cur)) { closeView = cur; break; }
+                cur = cur.superview;
+            }
+            if (!closeView) continue;
+            UIView *ov = nil, *c2 = closeView;
+            g = 0;
+            while (c2 && c2 != w && g++ < 12) {
+                if (c2 != rootView && !(rootView && [rootView isDescendantOfView:c2])) {
+                    CGRect r = [c2 convertRect:c2.bounds toView:nil];
+                    if (r.size.width >= sw * 0.55 && r.size.height >= sh * 0.45) ov = c2;
+                }
+                c2 = c2.superview;
+            }
+            if (!ov) continue;
+            if (!gFCOverlayTries) gFCOverlayTries = [NSMapTable weakToStrongObjectsMapTable];
+            NSInteger tries = [[gFCOverlayTries objectForKey:ov] integerValue];
+            if (tries >= 2) continue;
+            NSArray *texts = FCTextsOf(ov);
+            if (texts.count > 60) continue;
+            BOOL splash = FCTextsAreSplash(texts);
+            BOOL popup = !splash && FCTextsArePromoPopup(texts);
+            if (!splash && !popup) continue;
+            [gFCOverlayTries setObject:@(tries + 1) forKey:ov];
+            FCTriggerOverlayClose(closeView, ov);
+            if (splash) gFCSplashHits++; else gFCPopupHits++;
+            CGRect or = [ov convertRect:ov.bounds toView:nil];
+            FCLog(@"v60 自动关闭%@：%@ %.0fx%.0f (文案%lu)",
+                  splash ? @"开屏" : @"弹窗", NSStringFromClass([ov class]),
+                  or.size.width, or.size.height, (unsigned long)texts.count);
+            return;
+        }
+    }
+}
 
 #pragma mark - v40/v41：DX 高度规格归零（唯一能真正减高度的入口）
 // 注意：这几个函数必须放在 #ifdef FC_DEEP_HOOKS 之外——扫描阶段在 A/Pure 档也会调用，
@@ -2411,6 +2592,13 @@ static void FCRestoreAllBlockedForPicking(void) {
     }
     if (gFCBlockedSeen) [gFCBlockedSeen removeAllObjects];
     gFCBlockedUnique = 0;
+    // v60：恢复自动关闭时隐藏的开屏/弹窗浮层
+    if (gFCOverlayHidden) {
+        for (UIView *ov in [gFCOverlayHidden allObjects]) {
+            @try { ov.hidden = NO; } @catch (NSException *e) { }
+        }
+        [gFCOverlayHidden removeAllObjects];
+    }
     // v42：同时清实例级「源头拦截」标记，否则还原了 frame 也还是空的：
     // setData/setTemplateItem hook 看到 kFCBlockedRoot 就直接 return，数据永远不灌进去。
     NSUInteger cleared = 0;
@@ -2773,6 +2961,16 @@ static void FCApplyNativeRules(void) {
                 // 的卡片容器还在 → 留白方块。改为移除 FCCardShellForHide 找到的整块卡片。
                 // 用记录表保住 view（否则释放），规则删除时 FCRestoreFlattenedIfNeeded 插回。
                 UIView *target = FCCardShellForHide(v);
+                // v60：内置文案命中 → 尽量隐藏整块小卡片（底部浮层 banner 等），
+                // 只压掉文字 label 的话背景和按钮还在。
+                if (builtinHit && !classHardHit) {
+                    UIView *box = FCCardContainerFrom(v);
+                    if (box && box != v) {
+                        CGRect br = [box convertRect:box.bounds toView:nil];
+                        CGFloat sw0 = [UIScreen mainScreen].bounds.size.width;
+                        if (br.size.height <= sh * 0.30 && br.size.width <= sw0 + 1) target = box;
+                    }
+                }
                 // v45：命中点若是落在表格行里，升级成「整行」再压——只压那行文字的话，
                 // 文字没了、行高 142pt 还在，浮标显示「规则命中 1」但页面上一片白
                 // （老大连着几版反馈「去不掉」的真身）。守卫：行不能太高、不能塞满正常内容。
@@ -2871,6 +3069,8 @@ static void FCScanOnce(void) {
     // 这是「无法选择广告元素」的根治：不扫就不会把用户想点的那块压掉。
     if (gFCPaused || gFCPickFreeze) { gFCWindows = FCAllWindows().count; return; }
     NSArray *windows = FCAllWindows(); gFCWindows = windows.count;
+    static NSUInteger sFCOverlayTick = 0;
+    BOOL overlayTick = (++sFCOverlayTick % 2) == 0;   // v60：约 0.25s 检查一次全屏浮层
     for (UIWindow *w in windows) {
         if (!w || w.hidden || w.alpha < 0.01) continue;
         NSString *wc = NSStringFromClass([w class]);
@@ -2913,6 +3113,7 @@ static void FCScanOnce(void) {
                 }
             }
         }
+        if (overlayTick) FCTryCloseOverlay(w);
     }
     FCApplyNativeRules();
     // v45：行高归零登记的自愈——行号对应的 cell 换人了（数据刷新/复用）就撤销，避免压掉正常行
@@ -4541,7 +4742,7 @@ static void FCAppendHeightOwnerDiag(void) {
 
 // 异步收集：原生视图树 + 每个 WKWebView 的 DOM 摘要，全部写进诊断文本框
 static void FCFillDiagnose(void) {
-    FCAppendDiagText(@"===== FC 页面诊断 v59 =====");
+    FCAppendDiagText(@"===== FC 页面诊断 v60 =====");
     FCAppendDiagText([NSString stringWithFormat:@"顶层VC: %@", NSStringFromClass([FCHostTopVC() class]) ?: @"-"]);
     NSArray<NSString *> *diagUserRules = FCUserRules();
     FCAppendDiagText([NSString stringWithFormat:@"用户规则 %lu 条 / 内置命中 %lu / 被挡节点 %lu（累计动作 %lu 轮）%@",
@@ -5038,7 +5239,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv59%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv60%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5050,7 +5251,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv59 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv60 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5061,7 +5262,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v59"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v60"
                               message:@"选择操作" preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5666,7 +5867,7 @@ static void FCInstallDeepHooks(void) {
 __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
-        FCLog(@"v59 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v60 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面
