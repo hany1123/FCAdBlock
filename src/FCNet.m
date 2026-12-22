@@ -17,6 +17,7 @@
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <ifaddrs.h>
+#import <net/if.h>
 #import <errno.h>
 
 #pragma mark - 全局状态
