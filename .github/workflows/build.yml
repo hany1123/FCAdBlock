@@ -18,8 +18,18 @@ jobs:
 
       - name: 安装 Theos / ldid / dpkg
         run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_ANALYTICS=1
           brew install ldid dpkg || true
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          for i in 1 2 3; do
+            rm -rf "$HOME/theos"
+            if git clone --depth 1 https://github.com/theos/theos.git "$HOME/theos"; then
+              break
+            fi
+            echo "clone 第 $i 次失败，重试"; sleep 5
+          done
+          test -d "$HOME/theos" || { echo "Theos 克隆失败"; exit 1; }
+          (cd "$HOME/theos" && git submodule update --init --depth 1 || true)
           echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
           echo "$HOME/theos/bin" >> "$GITHUB_PATH"
           mkdir -p "$HOME/theos/lib" out/deb
