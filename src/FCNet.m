@@ -1,5 +1,5 @@
 //
-//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v52）
+//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v57）
 //  设计说明见 FCNet.h 顶部注释。
 //
 //  几条硬约束（都是真机上踩过的）：
@@ -77,6 +77,94 @@ static NSDictionary<NSString *, NSString *> *FCNetHeaders(NSDictionary *raw) {
     return out;
 }
 
+// v57：敏感字段判定。只做字段名匹配，不尝试猜测值。
+static BOOL FCNetIsSensitiveKey(NSString *key) {
+    if (!key.length) return NO;
+    NSString *k = key.lowercaseString;
+    static NSArray<NSString *> *words = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ words = @[
+        @"authorization", @"proxy-authorization", @"cookie", @"set-cookie",
+        @"token", @"access_token", @"refresh_token", @"id_token",
+        @"session", @"sessionid", @"jsessionid", @"phpsessid",
+        @"password", @"passwd", @"pwd", @"secret", @"apikey", @"api_key",
+        @"ticket", @"signature",
+    ]; });
+    for (NSString *w in words) if ([k rangeOfString:w].location != NSNotFound) return YES;
+    return NO;
+}
+
+static NSString *FCNetMaskValue(NSString *value) {
+    return value.length ? @"***" : @"";
+}
+
+NSDictionary<NSString *, NSString *> *FCNetMaskHeaders(NSDictionary<NSString *, NSString *> *headers) {
+    if (![headers isKindOfClass:[NSDictionary class]] || !headers.count) return headers ?: @{};
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionaryWithCapacity:headers.count];
+    for (NSString *k in headers) {
+        NSString *v = headers[k];
+        out[k] = FCNetIsSensitiveKey(k) ? FCNetMaskValue(v) : (v ?: @"");
+    }
+    return out;
+}
+
+// 先按 JSON 递归脱敏（保留结构），再对纯文本做 query / form 正则脱敏。
+static id FCNetMaskJSONObject(id obj) {
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        for (id k in (NSDictionary *)obj) {
+            NSString *ks = [k isKindOfClass:[NSString class]] ? k : [k description];
+            id v = ((NSDictionary *)obj)[k];
+            if (FCNetIsSensitiveKey(ks)) out[ks] = @"***";
+            else out[ks] = FCNetMaskJSONObject(v);
+        }
+        return out;
+    }
+    if ([obj isKindOfClass:[NSArray class]]) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (id v in (NSArray *)obj) [out addObject:FCNetMaskJSONObject(v)];
+        return out;
+    }
+    return obj;
+}
+
+NSString *FCNetMaskSensitiveText(NSString *text) {
+    if (!text.length) return text ?: @"";
+    // JSON：尽量保持结构，只把敏感字段的值替换成 "***"
+    NSString *trim = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trim.length > 1 && ([trim hasPrefix:@"{"] || [trim hasPrefix:@"["])) {
+        NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (obj) {
+            id masked = FCNetMaskJSONObject(obj);
+            NSData *md = [NSJSONSerialization dataWithJSONObject:masked
+                                                         options:NSJSONWritingPrettyPrinted
+                                                           error:nil];
+            if (md) {
+                NSString *ms = [[NSString alloc] initWithData:md encoding:NSUTF8StringEncoding];
+                if (ms.length) return ms;
+            }
+        }
+    }
+    NSString *out = text;
+    // JSON 片段（即使整段不是合法 JSON，也尽量把敏感键的值遮掉）
+    NSArray<NSString *> *patterns = @[
+        @"(?i)(\"[^\"]*(?:token|session|password|passwd|pwd|secret|authorization|cookie|ticket|signature)[^\"]*\"\\s*:\\s*\")([^\"]*)(\")",
+        @"(?i)(\"[^\"]*(?:token|session|password|passwd|pwd|secret|authorization|cookie|ticket|signature)[^\"]*\"\\s*:\\s*)([^,}\\]\\s]+)",
+        @"(?i)((?:^|[?&])(?:[^=&]*(?:token|session|password|passwd|pwd|secret|authorization|cookie|ticket|signature)[^=&]*)=)([^&#\\s]*)",
+    ];
+    NSArray<NSString *> *templates = @[@"$1***$3", @"$1\"***\"", @"$1***"];
+    for (NSUInteger i = 0; i < patterns.count; i++) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:patterns[i]
+                                                                            options:0 error:nil];
+        if (!re) continue;
+        out = [re stringByReplacingMatchesInString:out options:0
+                                             range:NSMakeRange(0, out.length)
+                                      withTemplate:templates[i]];
+    }
+    return out;
+}
+
 // v53：静态资源判定——图片/脚本/字体/音视频不接管。
 // 接管意味着「我们自己重发一次」，对几百 KB 的图片纯属浪费，还会拖慢首屏。
 // 老大真正要看的是 API 接口的 body，静态资源跳过不影响使用。
@@ -98,44 +186,59 @@ static BOOL FCNetIsStaticResource(NSString *url) {
     return NO;
 }
 
-// v53：把请求体读出来。很多 App 用 HTTPBodyStream 提交 POST（尤其大 body），
-// 这时 HTTPBody 是 nil——直接重发会把 body 丢掉，App 侧表现为「提交失败/参数丢了」。
-// stream 只能顺序读一次，读完要设回 HTTPBody 并把 stream 清掉。
-static NSData *FCNetBodyOfRequest(NSURLRequest *req) {
+// v57：只读取 HTTPBody，绝不消费 HTTPBodyStream。
+// stream 只能顺序读一次；一旦我们把它读掉，App 重发时就拿不到 body，请求会被截断/损坏。
+// 对 stream 请求只采集请求头与 URL，body 标记为未采集，原 stream 原样转发。
+static NSData *FCNetCapturedRequestBody(NSURLRequest *req) {
     if (!req) return nil;
-    if (req.HTTPBody.length) return req.HTTPBody;
-    NSInputStream *st = req.HTTPBodyStream;
-    if (!st) return nil;
-    [st open];
-    NSMutableData *buf = [NSMutableData data];
-    uint8_t tmp[8192];
-    NSInteger n = 0;
-    while ((n = [st read:tmp maxLength:sizeof(tmp)]) > 0) {
-        [buf appendBytes:tmp length:(NSUInteger)n];
-        if (buf.length > kMaxBodyBytes * 4) break;   // 上限保护，别为超大上传把内存吃爆
-    }
-    [st close];
-    return buf.length ? buf : nil;
+    return req.HTTPBody;
 }
 
-// v53：净化响应头。我们重发请求用的是 NSURLSession，它会自动 gzip 解压并剥离分块，
-// 所以我们拿到的 data 是「已解压」的；但原响应头里还写着 Content-Encoding: gzip
-// 和原始的 Content-Length —— 原样回给 App，App 会去解压一段已经解压过的数据 → 解析失败。
-// 这是接管模式最隐蔽的一个坑：不改的话表现为「一开抓包，App 里页面全白」。
-static NSHTTPURLResponse *FCNetSanitizedResponse(NSHTTPURLResponse *hr, NSUInteger bodyLen) {
+// v57：净化响应头。NSURLSession 会自动解压 gzip 并剥离分块，因此回给 App 的 data
+// 已经是「解压后」的字节；原响应里的编码/长度/分块/校验头必须全部去掉，否则 App
+// 会按旧头再次解压或按旧长度截断 → 解析失败。返回一份可继续修改的字典。
+static NSMutableDictionary *FCNetSanitizedHeaderDict(NSHTTPURLResponse *hr) {
+    if (!hr) return [NSMutableDictionary dictionary];
+    NSDictionary *raw = [hr allHeaderFields] ?: @{};
+    static NSSet<NSString *> *drop = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ drop = [NSSet setWithArray:@[
+        @"content-encoding", @"content-length", @"transfer-encoding",
+        @"connection", @"keep-alive", @"proxy-connection", @"trailer", @"te", @"upgrade",
+        @"content-range", @"content-md5", @"digest", @"content-digest", @"repr-digest",
+    ]]; });
+    NSMutableDictionary *h = [NSMutableDictionary dictionaryWithCapacity:raw.count];
+    for (id k in raw) {
+        NSString *ks = [k isKindOfClass:[NSString class]] ? k : [k description];
+        if (!ks.length) continue;
+        if ([drop containsObject:ks.lowercaseString]) continue;
+        h[ks] = raw[k];
+    }
+    return h;
+}
+
+static NSHTTPURLResponse *FCNetResponseWithHeaders(NSHTTPURLResponse *hr,
+                                                   NSDictionary *headers,
+                                                   NSUInteger bodyLen) {
     if (!hr) return nil;
-    NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:[hr allHeaderFields] ?: @{}];
-    [h removeObjectForKey:@"Content-Encoding"];
-    [h removeObjectForKey:@"content-encoding"];
-    [h removeObjectForKey:@"Content-Length"];
-    [h removeObjectForKey:@"content-length"];
-    [h setObject:[NSString stringWithFormat:@"%lu", (unsigned long)bodyLen]
-          forKey:@"Content-Length"];
+    NSMutableDictionary *h = [NSMutableDictionary dictionaryWithDictionary:headers ?: @{}];
+    h[@"Content-Length"] = [NSString stringWithFormat:@"%lu", (unsigned long)bodyLen];
     NSHTTPURLResponse *out = [[NSHTTPURLResponse alloc] initWithURL:hr.URL
                                                         statusCode:hr.statusCode
                                                        HTTPVersion:@"HTTP/1.1"
                                                       headerFields:h];
     return out ?: hr;
+}
+
+static NSURLCacheStoragePolicy FCNetCachePolicyForRequest(NSURLRequest *req, BOOL modified) {
+    if (modified) return NSURLCacheStorageNotAllowed;
+    switch (req.cachePolicy) {
+        case NSURLRequestReloadIgnoringLocalCacheData:
+        case NSURLRequestReloadIgnoringLocalAndRemoteCacheData:
+            return NSURLCacheStorageNotAllowed;
+        default:
+            return NSURLCacheStorageAllowed;
+    }
 }
 
 // v53：去重——同一个请求会被两条路各记一次（NSURLProtocol 的「协议」+ Deep 档
@@ -215,7 +318,10 @@ NSArray<NSDictionary *> *FCNetRules(void) { return [FCNetLoadRules() copy]; }
 
 void FCNetSetRules(NSArray<NSDictionary *> *rules) {
     NSMutableArray *a = [NSMutableArray array];
-    for (id o in rules) if ([o isKindOfClass:[NSDictionary class]]) [a addObject:o];
+    for (id o in rules) {
+        if (![o isKindOfClass:[NSDictionary class]]) continue;
+        if (![a containsObject:o]) [a addObject:o];   // v57：相同规则只保留一条
+    }
     @synchronized (FCNetLock()) { gRuleCache = a; }
     [[NSUserDefaults standardUserDefaults] setObject:a forKey:kFCNetRulesKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -224,6 +330,7 @@ void FCNetSetRules(NSArray<NSDictionary *> *rules) {
 void FCNetAddRule(NSDictionary *rule) {
     if (![rule isKindOfClass:[NSDictionary class]]) return;
     NSMutableArray *a = [NSMutableArray arrayWithArray:FCNetLoadRules()];
+    if ([a containsObject:rule]) return;   // v57：避免重复点击「一键处理」把规则表堆满
     [a addObject:rule];
     FCNetSetRules(a);
 }
@@ -249,6 +356,8 @@ NSString *FCNetRuleExplain(NSDictionary *rule) {
     if ([rule[@"reqHeadersRemove"] isKindOfClass:[NSArray class]]) [acts addObject:@"删请求头"];
     if ([rule[@"reqBodyFind"] isKindOfClass:[NSString class]]) [acts addObject:@"改请求体"];
     if ([rule[@"respHeadersSet"] isKindOfClass:[NSDictionary class]]) [acts addObject:@"改响应头"];
+    if ([rule[@"respHeadersRemove"] isKindOfClass:[NSArray class]]) [acts addObject:@"删响应头"];
+    if ([rule[@"respJSONSet"] isKindOfClass:[NSDictionary class]]) [acts addObject:@"改JSON字段"];
     if ([rule[@"respBodyFind"] isKindOfClass:[NSString class]]) [acts addObject:@"改响应体"];
     NSString *name = [rule[@"name"] isKindOfClass:[NSString class]] ? rule[@"name"] : nil;
     NSString *tail = acts.count ? [acts componentsJoinedByString:@"/"] : @"(无动作)";
@@ -257,30 +366,37 @@ NSString *FCNetRuleExplain(NSDictionary *rule) {
             [parts componentsJoinedByString:@" "], tail];
 }
 
-// 找第一条命中的启用规则；没命中返回 nil（= 完全透传）
-static NSDictionary *FCNetRuleForRequest(NSURLRequest *req) {
-    if (!req.URL) return nil;
+// v57：收集**所有**命中的启用规则（按用户规则顺序）。旧实现命中第一条就返回，
+// 而自动分析会给同一接口生成多条规则（如多个广告开关），导致只有第一条生效。
+static NSArray<NSDictionary *> *FCNetRulesForRequest(NSURLRequest *req) {
+    if (!req.URL) return @[];
     NSString *urlStr = req.URL.absoluteString;
     NSString *method = req.HTTPMethod.length ? req.HTTPMethod.uppercaseString : @"GET";
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     for (NSDictionary *r in FCNetLoadRules()) {
+        if (![r isKindOfClass:[NSDictionary class]]) continue;
         if ([r[@"enabled"] isKindOfClass:[NSNumber class]] && ![r[@"enabled"] boolValue]) continue;
         NSString *rm = [r[@"method"] isKindOfClass:[NSString class]] ? r[@"method"] : nil;
         if (rm.length && ![rm isEqualToString:@"*"] &&
             ![rm.uppercaseString isEqualToString:method]) continue;
         NSString *pattern = [r[@"url"] isKindOfClass:[NSString class]] ? r[@"url"] : nil;
-        if (!pattern.length) return r;      // 没写 URL = 匹配全部（危险但用户明确要）
+        if (!pattern.length) { [out addObject:r]; continue; }   // 没写 URL = 匹配全部
         NSRegularExpression *re = FCNetRegex(pattern);
         if (!re) continue;
         if ([re numberOfMatchesInString:urlStr options:0
-                                  range:NSMakeRange(0, urlStr.length)] > 0) return r;
+                                  range:NSMakeRange(0, urlStr.length)] > 0) [out addObject:r];
     }
-    return nil;
+    return out;
+}
+
+static BOOL FCNetHasRuleForRequest(NSURLRequest *req) {
+    return FCNetRulesForRequest(req).count > 0;
 }
 
 #pragma mark - 采集
 
 void FCNetSetEnabled(BOOL on) {
-    gNetOn = on;
+    @synchronized (FCNetLock()) { gNetOn = on; }
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:kFCNetEnabledKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     if (on) {
@@ -306,11 +422,15 @@ void FCNetSetEnabled(BOOL on) {
     }
 }
 
-BOOL FCNetEnabled(void) { return gNetOn; }
+BOOL FCNetEnabled(void) {
+    @synchronized (FCNetLock()) { return gNetOn; }
+}
 
-BOOL FCNetListenOnly(void) { return gNetListenOnly; }
+BOOL FCNetListenOnly(void) {
+    @synchronized (FCNetLock()) { return gNetListenOnly; }
+}
 void FCNetSetListenOnly(BOOL on) {
-    gNetListenOnly = on;
+    @synchronized (FCNetLock()) { gNetListenOnly = on; }
     [[NSUserDefaults standardUserDefaults] setBool:on forKey:kFCNetListenKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
@@ -334,6 +454,126 @@ void FCNetClearRecords(void) {
     FCNetRefreshPanelIfVisible();
 }
 
+// v57：重发请求用的会话。显式接上共享 Cookie / 凭据 / 缓存，尽量贴近 App 原会话；
+// 自定义 TLS、代理、URLProtocolClasses 无法从单个 NSURLRequest 还原，这是本模块的固有限制。
+static NSURLSession *FCNetSharedSession(void) {
+    static NSURLSession *session = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+        cfg.HTTPCookieStorage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+        cfg.URLCredentialStorage = [NSURLCredentialStorage sharedCredentialStorage];
+        cfg.URLCache = [NSURLCache sharedURLCache];
+        cfg.HTTPShouldSetCookies = YES;
+        cfg.requestCachePolicy = NSURLRequestUseProtocolCachePolicy;
+        cfg.timeoutIntervalForRequest = 60;
+        session = [NSURLSession sessionWithConfiguration:cfg delegate:nil delegateQueue:nil];
+    });
+    return session;
+}
+
+// v57：把规则里的响应头改写应用到已净化的头字典上。
+static void FCNetApplyResponseHeaderRules(NSArray<NSDictionary *> *rules, NSMutableDictionary *headers) {
+    if (![rules isKindOfClass:[NSArray class]] || ![headers isKindOfClass:[NSMutableDictionary class]]) return;
+    for (NSDictionary *rule in rules) {
+        if (![rule isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *setH = rule[@"respHeadersSet"];
+        if ([setH isKindOfClass:[NSDictionary class]]) {
+            for (id k in setH) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                id v = setH[k];
+                headers[k] = [v isKindOfClass:[NSString class]] ? v : [v description];
+            }
+        }
+        NSArray *rmH = rule[@"respHeadersRemove"];
+        if ([rmH isKindOfClass:[NSArray class]]) {
+            for (id k in rmH) {
+                if (![k isKindOfClass:[NSString class]]) continue;
+                for (NSString *hk in [headers.allKeys copy]) {
+                    if ([hk caseInsensitiveCompare:k] == NSOrderedSame) [headers removeObjectForKey:hk];
+                }
+            }
+        }
+    }
+}
+
+// v57：JSON 路径（a.b[0].c）定位与修改。使用 mutableContainers 解析后原地修改，
+// 避免旧实现「按字段名找第一次出现」在嵌套/重复字段时改错位置。
+static NSArray<NSString *> *FCNetJSONPathTokens(NSString *path) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSString *p = [path stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!p.length) return out;
+    NSUInteger i = 0;
+    while (i < p.length) {
+        unichar c = [p characterAtIndex:i];
+        if (c == '.') { i++; continue; }
+        if (c == '[') {
+            NSUInteger j = i + 1;
+            while (j < p.length && [p characterAtIndex:j] != ']') j++;
+            if (j >= p.length) break;
+            [out addObject:[p substringWithRange:NSMakeRange(i, j - i + 1)]];
+            i = j + 1;
+            continue;
+        }
+        NSUInteger j = i;
+        while (j < p.length && [p characterAtIndex:j] != '.' && [p characterAtIndex:j] != '[') j++;
+        if (j > i) [out addObject:[p substringWithRange:NSMakeRange(i, j - i)]];
+        i = j;
+    }
+    return out;
+}
+
+static BOOL FCNetJSONSetValueAtPath(id root, NSString *path, id value) {
+    NSArray<NSString *> *tokens = FCNetJSONPathTokens(path);
+    if (!tokens.count || !root) return NO;
+    id cur = root;
+    for (NSUInteger i = 0; i + 1 < tokens.count; i++) {
+        NSString *t = tokens[i];
+        if ([t hasPrefix:@"["] && [t hasSuffix:@"]"]) {
+            if (![cur isKindOfClass:[NSMutableArray class]]) return NO;
+            NSInteger idx = [[t substringWithRange:NSMakeRange(1, t.length - 2)] integerValue];
+            NSMutableArray *arr = (NSMutableArray *)cur;
+            if (idx < 0 || (NSUInteger)idx >= arr.count) return NO;
+            cur = arr[(NSUInteger)idx];
+        } else {
+            if (![cur isKindOfClass:[NSMutableDictionary class]]) return NO;
+            NSMutableDictionary *d = (NSMutableDictionary *)cur;
+            cur = d[t];
+            if (!cur) return NO;
+        }
+    }
+    NSString *last = tokens.lastObject;
+    id newVal = value ?: [NSNull null];
+    if ([last hasPrefix:@"["] && [last hasSuffix:@"]"]) {
+        if (![cur isKindOfClass:[NSMutableArray class]]) return NO;
+        NSMutableArray *arr = (NSMutableArray *)cur;
+        NSInteger idx = [[last substringWithRange:NSMakeRange(1, last.length - 2)] integerValue];
+        if (idx < 0 || (NSUInteger)idx >= arr.count) return NO;
+        arr[(NSUInteger)idx] = newVal;
+        return YES;
+    }
+    if (![cur isKindOfClass:[NSMutableDictionary class]]) return NO;
+    NSMutableDictionary *d = (NSMutableDictionary *)cur;
+    if (!d[last]) return NO;   // 只修改已存在的字段，避免凭空造结构
+    d[last] = newVal;
+    return YES;
+}
+
+static NSData *FCNetApplyJSONRules(NSData *data, NSDictionary *jsonSet) {
+    if (!data.length || ![jsonSet isKindOfClass:[NSDictionary class]] || !jsonSet.count) return nil;
+    id root = [NSJSONSerialization JSONObjectWithData:data
+                                              options:NSJSONReadingMutableContainers
+                                                error:nil];
+    if (!root) return nil;
+    BOOL changed = NO;
+    for (id k in jsonSet) {
+        if (![k isKindOfClass:[NSString class]]) continue;
+        if (FCNetJSONSetValueAtPath(root, k, jsonSet[k])) changed = YES;
+    }
+    if (!changed) return nil;
+    return [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+}
+
 #pragma mark - NSURLProtocol 接管层（改写 / 伪造 / 阻断）
 
 // 只在「命中规则」时接管。没命中一律 return NO 完全透传——这是不影响正常网络的前提。
@@ -342,15 +582,16 @@ void FCNetClearRecords(void) {
 @property (nonatomic, assign) BOOL fcStopped;   // v52：已 stopLoading，回调里不再打扰 client
 // 这两个方法定义在下面，这里先声明——否则 startLoading 里调用时编译器按 id 处理，
 // applyResponseRules 返回 NSData* 会被当成 id，虽然能编过但类型丢了，容易埋坑。
-- (void)applyRequestRules:(NSDictionary *)rule to:(NSMutableURLRequest *)m;
-- (NSData *)applyResponseRules:(NSDictionary *)rule data:(NSData *)data
+- (void)applyRequestRules:(NSArray<NSDictionary *> *)rules to:(NSMutableURLRequest *)m;
+- (NSData *)applyResponseRules:(NSArray<NSDictionary *> *)rules data:(NSData *)data
                           resp:(NSURLResponse *)resp rec:(FCNetRecord *)rec;
 @end
 
 @implementation FCNetProtocol
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request {
-    if (!gNetOn) return NO;
+    // v57：安全模式最先判断——不接管、不采集、不执行任何改写规则，App 网络零影响。
+    if (FCNetListenOnly()) return NO;
     if (!request.URL) return NO;
     NSString *scheme = request.URL.scheme.lowercaseString;
     if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return NO;
@@ -359,15 +600,16 @@ void FCNetClearRecords(void) {
     NSString *url = request.URL.absoluteString;
     if (url.length > 4000) return NO;
 
-    // ① 命中改写规则 → 必须接管，否则改不了
-    if (FCNetRuleForRequest(request)) return YES;
+    // ① 命中改写规则 → 必须接管，否则改不了。规则独立于采集开关：
+    //    关掉采集只停止记录，不应让已经配置好的拦截/改写规则失效。
+    if (FCNetHasRuleForRequest(request)) return YES;
 
-    // ② 安全模式（应急逃生）：不接管、不采集，完全放行
-    if (gNetListenOnly) return NO;
+    // ② 采集关闭 → 不接管
+    if (!FCNetEnabled()) return NO;
 
     // ③ 静态资源跳过：图片/脚本/字体/音视频接管等于白重发一遍，拖慢首屏
     if (FCNetIsStaticResource(url)) {
-        __sync_fetch_and_add(&gNetStaticSkip, 1);
+        @synchronized (FCNetLock()) { gNetStaticSkip++; }
         return NO;
     }
 
@@ -380,7 +622,16 @@ void FCNetClearRecords(void) {
 
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
 
-+ (BOOL)requestIsCacheEquivalent:(NSURLRequest *)a toRequest:(NSURLRequest *)b { return NO; }
++ (BOOL)requestIsCacheEquivalent:(NSURLRequest *)a toRequest:(NSURLRequest *)b {
+    if (a == b) return YES;
+    if (!a || !b) return NO;
+    if (![a.URL isEqual:b.URL]) return NO;
+    NSString *ma = a.HTTPMethod.length ? a.HTTPMethod.uppercaseString : @"GET";
+    NSString *mb = b.HTTPMethod.length ? b.HTTPMethod.uppercaseString : @"GET";
+    if (![ma isEqualToString:mb]) return NO;
+    if (a.cachePolicy != b.cachePolicy) return NO;
+    return YES;
+}
 
 - (void)stopLoading {
     self.fcStopped = YES;   // v52：先立标记，之后到达的回调一律丢弃
@@ -389,8 +640,11 @@ void FCNetClearRecords(void) {
 
 - (void)startLoading {
     NSURLRequest *origin = self.request;
-    NSDictionary *rule = FCNetRuleForRequest(origin);
-    @synchronized (FCNetLock()) { gNetHandledCount++; }   // v53：接管计数，面板上能看见
+    NSArray<NSDictionary *> *rules = FCNetRulesForRequest(origin);
+    BOOL collect = FCNetEnabled();   // v57：采集关闭时仍执行规则，只是不记录
+    if (collect) {
+        @synchronized (FCNetLock()) { gNetHandledCount++; }
+    }
 
     FCNetRecord *rec = [FCNetRecord new];
     rec.date = [NSDate date];
@@ -400,22 +654,36 @@ void FCNetClearRecords(void) {
     rec.host = origin.URL.host;
     rec.path = origin.URL.path.length ? origin.URL.path : @"/";
     rec.reqHeaders = FCNetHeaders([origin allHTTPHeaderFields]);
-    // v53：HTTPBodyStream 形式的 POST 也要读出来。很多 App 提交 JSON/表单走 stream，
-    // 这时 HTTPBody 是 nil——记录里没有 body，下面重发还会把 body 丢掉（App 表现为提交失败）。
-    NSData *reqBody = FCNetBodyOfRequest(origin);
+    // v57：只采集 HTTPBody；HTTPBodyStream 不消费，原样转发（见函数注释）。
+    NSData *reqBody = FCNetCapturedRequestBody(origin);
     rec.reqBody = FCNetClip(reqBody);
     rec.source = @"协议";
-    // v52：name 可能被存成非字符串（早期版本/手改配置），直接当 NSString 用会崩
-    NSString *rname = [rule[@"name"] isKindOfClass:[NSString class]] ? rule[@"name"] : nil;
-    rec.note = rule ? [@"命中: " stringByAppendingString:(rname.length ? rname : @"规则")] : nil;
+    if (!reqBody.length && origin.HTTPBodyStream) {
+        rec.note = @"请求体为 HTTPBodyStream（未采集，原样转发）";
+    }
+    // v57：把所有命中的规则名拼进 note，便于看清这次执行了哪些动作。
+    NSMutableArray<NSString *> *hitNames = [NSMutableArray array];
+    for (NSDictionary *r in rules) {
+        NSString *rn = [r[@"name"] isKindOfClass:[NSString class]] ? r[@"name"] : @"规则";
+        if (rn.length) [hitNames addObject:rn];
+    }
+    if (hitNames.count) {
+        NSString *joined = [hitNames componentsJoinedByString:@" / "];
+        NSString *hitNote = [@"命中: " stringByAppendingString:joined];
+        rec.note = rec.note.length ? [rec.note stringByAppendingFormat:@" / %@", hitNote] : hitNote;
+    }
 
     // ① 阻断
-    if ([rule[@"block"] boolValue]) {
+    NSDictionary *blockRule = nil;
+    for (NSDictionary *r in rules) {
+        if ([r[@"block"] boolValue]) { blockRule = r; break; }
+    }
+    if (blockRule) {
         rec.status = -1;
         rec.failed = YES;
         rec.errText = @"已被规则阻断";
         rec.note = @"已阻断";
-        FCNetPushRecord(rec);
+        if (collect) FCNetPushRecord(rec);
         NSError *e = [NSError errorWithDomain:@"FCNet" code:-999
                                      userInfo:@{NSLocalizedDescriptionKey: @"FCNet blocked"}];
         [self.client URLProtocol:self didFailWithError:e];
@@ -423,13 +691,20 @@ void FCNetClearRecords(void) {
     }
 
     // ② 伪造响应
-    NSDictionary *mock = rule[@"mock"];
+    NSDictionary *mock = nil;
+    for (NSDictionary *r in rules) {
+        if ([r[@"mock"] isKindOfClass:[NSDictionary class]]) { mock = r[@"mock"]; break; }
+    }
     if ([mock isKindOfClass:[NSDictionary class]]) {
         NSInteger st = [mock[@"status"] integerValue] ?: 200;
         NSDictionary *hs = FCNetHeaders(mock[@"headers"]) ?: @{@"Content-Type": @"application/json"};
         NSString *bodyStr = mock[@"body"];
         NSData *body = [bodyStr isKindOfClass:[NSString class]]
             ? [bodyStr dataUsingEncoding:NSUTF8StringEncoding] : nil;
+        if (body.length) {
+            NSData *rw = [self applyResponseRules:rules data:body resp:nil rec:rec];
+            if (rw) body = rw;
+        }
         NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:origin.URL
                                                              statusCode:st
                                                             HTTPVersion:@"HTTP/1.1"
@@ -439,7 +714,7 @@ void FCNetClearRecords(void) {
         rec.respBody = FCNetClip(body);
         rec.note = @"已伪造响应";
         rec.cost = 0;
-        FCNetPushRecord(rec);
+        if (collect) FCNetPushRecord(rec);
         [self.client URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
         if (body.length) [self.client URLProtocol:self didLoadData:body];
         [self.client URLProtocolDidFinishLoading:self];
@@ -448,20 +723,16 @@ void FCNetClearRecords(void) {
 
     // ③ 应用请求改写后自己发
     NSMutableURLRequest *m = [origin mutableCopy];
-    [self applyRequestRules:rule to:m];
-    // v53：原请求是 HTTPBodyStream 时，mutableCopy 出来的 m 里 HTTPBody 仍是 nil，
-    // 直接重发 = body 丢了。把读出来的 body 塞回去，并清掉 stream。
-    if (!m.HTTPBody.length && reqBody.length) {
-        m.HTTPBody = reqBody;
-        m.HTTPBodyStream = nil;
-        [m setValue:[NSString stringWithFormat:@"%lu", (unsigned long)reqBody.length]
-            forHTTPHeaderField:@"Content-Length"];
-    }
+    [self applyRequestRules:rules to:m];
+    // 保留原请求的会话语义（缓存策略、超时、Cookie 处理等）；mutableCopy 已带上大部分字段。
+    m.cachePolicy = origin.cachePolicy;
+    m.timeoutInterval = origin.timeoutInterval;
+    m.HTTPShouldHandleCookies = origin.HTTPShouldHandleCookies;
     [NSURLProtocol setProperty:@YES forKey:kFCNetHandled inRequest:m];
 
     NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();
     __weak typeof(self) weakSelf = self;
-    self.fcTask = [[NSURLSession sharedSession]
+    self.fcTask = [FCNetSharedSession()
         dataTaskWithRequest:m
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
             typeof(self) self_ = weakSelf;
@@ -483,29 +754,30 @@ void FCNetClearRecords(void) {
                         : @"响应体已解压(gzip)";
                 }
             }
-            NSData *finalData = data;
+            NSData *finalData = data ?: [NSData data];
             // ④ 响应改写（在回给 App 之前）
-            NSData *rewritten = [self_ applyResponseRules:rule data:data resp:resp rec:rec];
+            NSData *rewritten = [self_ applyResponseRules:rules data:finalData resp:resp rec:rec];
             if (rewritten) finalData = rewritten;
             rec.respBody = FCNetClip(finalData);
             if (err) { rec.failed = YES; rec.errText = err.localizedDescription; }
-            FCNetPushRecord(rec);
+            if (collect) FCNetPushRecord(rec);
 
             if (err) {
                 [self_.client URLProtocol:self_ didFailWithError:err];
                 return;
             }
             if (resp) {
-                // v53：净化响应头。finalData 已经被系统解压、去掉分块，
-                // 原头里的 Content-Encoding: gzip 与原始 Content-Length 若原样回给 App，
-                // App 会去解压一段已经解压过的数据 → 解析失败。
-                // 真机表现就是「一开抓包，App 里接口全挂、页面空白」，非常隐蔽。
+                // v57：净化响应头 + 应用规则里的响应头改写，再补上新的 Content-Length。
                 NSURLResponse *outResp = resp;
                 if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-                    outResp = FCNetSanitizedResponse((NSHTTPURLResponse *)resp, finalData.length);
+                    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)resp;
+                    NSMutableDictionary *h = FCNetSanitizedHeaderDict(hr);
+                    FCNetApplyResponseHeaderRules(rules, h);
+                    outResp = FCNetResponseWithHeaders(hr, h, finalData.length);
                 }
+                NSURLCacheStoragePolicy policy = FCNetCachePolicyForRequest(origin, rules.count > 0);
                 [self_.client URLProtocol:self_ didReceiveResponse:outResp
-                       cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+                       cacheStoragePolicy:policy];
             }
             if (finalData.length) [self_.client URLProtocol:self_ didLoadData:finalData];
             [self_.client URLProtocolDidFinishLoading:self_];
@@ -513,46 +785,65 @@ void FCNetClearRecords(void) {
     if (self.fcTask) [self.fcTask resume];
 }
 
-- (void)applyRequestRules:(NSDictionary *)rule to:(NSMutableURLRequest *)m {
-    if (![rule isKindOfClass:[NSDictionary class]]) return;
-    NSDictionary *setH = rule[@"reqHeadersSet"];
-    if ([setH isKindOfClass:[NSDictionary class]]) {
-        for (NSString *k in setH) [m setValue:[setH[k] description] forHTTPHeaderField:k];
-    }
-    NSArray *rmH = rule[@"reqHeadersRemove"];
-    if ([rmH isKindOfClass:[NSArray class]]) {
-        for (id k in rmH) if ([k isKindOfClass:[NSString class]]) [m setValue:nil forHTTPHeaderField:k];
-    }
-    NSString *find = rule[@"reqBodyFind"];
-    NSString *repl = rule[@"reqBodyReplace"];
-    if ([find isKindOfClass:[NSString class]] && find.length && m.HTTPBody.length) {
-        NSString *s = [[NSString alloc] initWithData:m.HTTPBody encoding:NSUTF8StringEncoding];
-        if (s.length && [s containsString:find]) {
-            NSString *ns = [s stringByReplacingOccurrencesOfString:find
-                                                        withString:(repl ?: @"")];
-            NSData *nd = [ns dataUsingEncoding:NSUTF8StringEncoding];
-            if (nd) {
-                m.HTTPBody = nd;
-                [m setValue:[NSString stringWithFormat:@"%lu", (unsigned long)nd.length]
-                    forHTTPHeaderField:@"Content-Length"];
+- (void)applyRequestRules:(NSArray<NSDictionary *> *)rules to:(NSMutableURLRequest *)m {
+    if (![rules isKindOfClass:[NSArray class]] || !m) return;
+    for (NSDictionary *rule in rules) {
+        if (![rule isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *setH = rule[@"reqHeadersSet"];
+        if ([setH isKindOfClass:[NSDictionary class]]) {
+            for (NSString *k in setH) [m setValue:[setH[k] description] forHTTPHeaderField:k];
+        }
+        NSArray *rmH = rule[@"reqHeadersRemove"];
+        if ([rmH isKindOfClass:[NSArray class]]) {
+            for (id k in rmH) if ([k isKindOfClass:[NSString class]]) [m setValue:nil forHTTPHeaderField:k];
+        }
+        NSString *find = rule[@"reqBodyFind"];
+        NSString *repl = rule[@"reqBodyReplace"];
+        if ([find isKindOfClass:[NSString class]] && find.length && m.HTTPBody.length) {
+            NSString *s = [[NSString alloc] initWithData:m.HTTPBody encoding:NSUTF8StringEncoding];
+            if (s.length && [s containsString:find]) {
+                NSString *ns = [s stringByReplacingOccurrencesOfString:find
+                                                            withString:(repl ?: @"")];
+                NSData *nd = [ns dataUsingEncoding:NSUTF8StringEncoding];
+                if (nd) {
+                    m.HTTPBody = nd;
+                    [m setValue:[NSString stringWithFormat:@"%lu", (unsigned long)nd.length]
+                        forHTTPHeaderField:@"Content-Length"];
+                }
             }
         }
     }
 }
 
-- (NSData *)applyResponseRules:(NSDictionary *)rule data:(NSData *)data
+- (NSData *)applyResponseRules:(NSArray<NSDictionary *> *)rules data:(NSData *)data
                           resp:(NSURLResponse *)resp rec:(FCNetRecord *)rec {
-    if (![rule isKindOfClass:[NSDictionary class]] || !data.length) return nil;
-    NSString *find = rule[@"respBodyFind"];
-    NSString *repl = rule[@"respBodyReplace"];
-    if (![find isKindOfClass:[NSString class]] || !find.length) return nil;
-    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!s.length || ![s containsString:find]) return nil;
-    NSString *ns = [s stringByReplacingOccurrencesOfString:find withString:(repl ?: @"")];
-    // 注意：note 可能为空（没命中命名规则时），nil 上拼接会得到 nil、把原信息丢掉
-    rec.note = rec.note.length ? [rec.note stringByAppendingString:@" / 已改响应体"]
-                               : @"已改响应体";
-    return [ns dataUsingEncoding:NSUTF8StringEncoding];
+    if (![rules isKindOfClass:[NSArray class]] || !data.length) return nil;
+    NSData *current = data;
+    BOOL changed = NO;
+    for (NSDictionary *rule in rules) {
+        if (![rule isKindOfClass:[NSDictionary class]]) continue;
+        // ① JSON 路径改写（自动分析生成，避免字段名重复时改错位置）
+        NSDictionary *jsonSet = rule[@"respJSONSet"];
+        if ([jsonSet isKindOfClass:[NSDictionary class]] && jsonSet.count) {
+            NSData *jd = FCNetApplyJSONRules(current, jsonSet);
+            if (jd.length) { current = jd; changed = YES; }
+        }
+        // ② 兼容旧规则：字面替换
+        NSString *find = rule[@"respBodyFind"];
+        NSString *repl = rule[@"respBodyReplace"];
+        if ([find isKindOfClass:[NSString class]] && find.length) {
+            NSString *s = [[NSString alloc] initWithData:current encoding:NSUTF8StringEncoding];
+            if (s.length && [s containsString:find]) {
+                NSString *ns = [s stringByReplacingOccurrencesOfString:find withString:(repl ?: @"")];
+                NSData *nd = [ns dataUsingEncoding:NSUTF8StringEncoding];
+                if (nd.length) { current = nd; changed = YES; }
+            }
+        }
+    }
+    if (!changed) return nil;
+    rec.note = rec.note.length ? [rec.note stringByAppendingString:@" / 已改响应"]
+                               : @"已改响应";
+    return current;
 }
 
 @end
@@ -599,12 +890,12 @@ static NSURLSessionDataTask *FCHookDataTaskCH(id self, SEL _cmd, NSURLRequest *r
                                              void (^completion)(NSData *, NSURLResponse *, NSError *)) {
     IMP orig = FCNetOrigIMP(self, _cmd);
     if (!orig) return nil;
-    if (!gNetOn || !req) {
+    if (!FCNetEnabled() || !req) {
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig)(self, _cmd, req, completion);
     }
     // 命中改写规则时原样交给下层——让 NSURLProtocol 接管去改写/伪造/阻断。
     // 注意：这里**绝不能**打 kFCNetHandled 标记，打了 canInitWithRequest 就会跳过，规则失效。
-    if (FCNetRuleForRequest(req)) {
+    if (FCNetHasRuleForRequest(req)) {
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, id))orig)(self, _cmd, req, completion);
     }
     // v53：静态资源不记（图片/脚本会挤爆 100 条环形，把真正的 API 顶掉）
@@ -640,9 +931,9 @@ static NSURLSessionDataTask *FCHookDataTaskCH(id self, SEL _cmd, NSURLRequest *r
 static NSURLSessionDataTask *FCHookDataTask(id self, SEL _cmd, NSURLRequest *req) {
     IMP orig = FCNetOrigIMP(self, _cmd);
     if (!orig) return nil;
-    if (!gNetOn || !req)
+    if (!FCNetEnabled() || !req)
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))orig)(self, _cmd, req);
-    if (FCNetRuleForRequest(req)) {
+    if (FCNetHasRuleForRequest(req)) {
         // 同上：交给 NSURLProtocol 接管，不打标记
         return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))orig)(self, _cmd, req);
     }
@@ -687,8 +978,12 @@ static void FCNetInstallHooks(void) {
 #pragma mark - 对外：启动
 
 void FCNetBootstrap(void) {
-    gNetOn = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetEnabledKey];
-    gNetListenOnly = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetListenKey];
+    BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetEnabledKey];
+    BOOL listen = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetListenKey];
+    @synchronized (FCNetLock()) {
+        gNetOn = on;
+        gNetListenOnly = listen;
+    }
 
     // v53：注册与装 hook 都**无条件**做。
     // v52 在这里 `if (!gNetOn) return;`，结果「先启动 App、再进面板点开采集」时
@@ -698,8 +993,8 @@ void FCNetBootstrap(void) {
     Class proto = NSClassFromString(@"FCNetProtocol");
     if (proto) [NSURLProtocol registerClass:proto];
     NSLog(@"[FCAdBlock] 网络模块 Bootstrap：采集=%@ 模式=%@ 协议注册=%@",
-          gNetOn ? @"开" : @"关",
-          gNetListenOnly ? @"安全(不接管)" : @"接管(采集全量)",
+          on ? @"开" : @"关",
+          listen ? @"安全(不接管)" : @"接管(采集全量)",
           proto ? @"成功" : @"失败(类不存在)");
 #ifdef FC_DEEP_HOOKS
     FCNetInstallHooks();

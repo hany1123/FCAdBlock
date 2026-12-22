@@ -1,5 +1,5 @@
 //
-//  FCNetSmart.m —— 抓包数据的一键分析 + 自动正则（v54）
+//  FCNetSmart.m —— 抓包数据的一键分析 + 自动正则（v57）
 //
 //  两件事，都围绕「让老大不用手写正则、不用人肉看 JSON」：
 //
@@ -113,9 +113,9 @@ NSString *FCNetAutoPatternForURL(NSString *url) {
             if (!s.length) continue;
             [p appendFormat:@"/%@", FCGeneralizeSegment(s)];
         }
-    } else {
-        [p appendString:@"/?"];   // 根路径：允许带不带斜杠
     }
+    // v57：路径结束边界——/ad/list 不能再匹配 /ad/list2；允许尾斜杠、query、hash。
+    [p appendString:@"(?:/)?(?:\\?[^#]*)?(?:#.*)?$"];
     return p;
 }
 
@@ -207,6 +207,20 @@ static NSInteger FCAdScoreForKey(NSString *key) {
     return s;
 }
 
+// v57：报告里的敏感字段值不直接展示。
+static BOOL FCIsSensitiveFieldKey(NSString *key) {
+    if (!key.length) return NO;
+    NSString *k = key.lowercaseString;
+    static NSArray<NSString *> *words = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ words = @[
+        @"authorization", @"cookie", @"token", @"session", @"password", @"passwd",
+        @"pwd", @"secret", @"apikey", @"api_key", @"ticket", @"signature",
+    ]; });
+    for (NSString *w in words) if ([k rangeOfString:w].location != NSNotFound) return YES;
+    return NO;
+}
+
 #pragma mark - JSON 扁平化
 
 // 输出元素：{ path, type, sample, score }
@@ -237,6 +251,7 @@ static void FCWalkJSON(id obj, NSString *prefix, NSMutableArray *out, int depth,
                                           out, depth + 1, budget);
             } else {
                 NSString *sample = [v description];
+                if (FCIsSensitiveFieldKey(k)) sample = @"***";
                 if (sample.length > 60) sample = [[sample substringToIndex:60] stringByAppendingString:@"…"];
                 [out addObject:@{@"path": path,
                                  @"type": [v isKindOfClass:[NSNumber class]] ? @"值" : @"文本",
@@ -343,7 +358,7 @@ FCNetAnalysis *FCNetAnalyzeRecord(FCNetRecord *rec) {
 
     // ---------- 接口概要 ----------
     [rep appendString:@"▍接口\n"];
-    [rep appendFormat:@"%@ %@\n", rec.method ?: @"?", rec.url ?: @"-"];
+    [rep appendFormat:@"%@ %@\n", rec.method ?: @"?", FCNetMaskSensitiveText(rec.url ?: @"-")];
     [rep appendFormat:@"状态 %ld · 响应 %@ · %.0fms · 来源 %@\n",
      (long)rec.status,
      rec.respBody.length ? [NSString stringWithFormat:@"%.1fKB", rec.respBody.length / 1024.0] : @"-",
@@ -359,8 +374,10 @@ FCNetAnalysis *FCNetAnalyzeRecord(FCNetRecord *rec) {
         for (NSURLQueryItem *it in q) {
             [kv addObject:[NSString stringWithFormat:@"%@=%@", it.name, it.value ?: @""]];
         }
+        NSString *kvText = FCNetMaskSensitiveText([kv componentsJoinedByString:@"&"]);
+        kvText = [kvText stringByReplacingOccurrencesOfString:@"&" withString:@", "];
         [rep appendFormat:@"query %lu 项：%@\n", (unsigned long)q.count,
-         [kv componentsJoinedByString:@", "]];
+         kvText];
     } else {
         [rep appendString:@"query 无\n"];
     }
@@ -402,45 +419,31 @@ FCNetAnalysis *FCNetAnalyzeRecord(FCNetRecord *rec) {
             }
         }
 
-        // ---------- 建议：布尔字段 true → false ----------
-        NSString *bodyText = [[NSString alloc] initWithData:rec.respBody encoding:NSUTF8StringEncoding];
+        // ---------- 建议：按 JSON path 精确修改（v57） ----------
         for (NSDictionary *node in flat) {
             NSInteger sc = [node[@"score"] integerValue];
             if (sc < 3) continue;
             NSString *key = node[@"key"];
             NSString *sample = node[@"sample"];
             NSString *type = node[@"type"];
+            NSString *path = node[@"path"];
+            if (!path.length) continue;
 
             // 布尔 true —— 最常见的广告开关，直接改成 false
             if ([type isEqualToString:@"值"] && [sample isEqualToString:@"1"]) {
-                NSString *span = FCSpanForKey(bodyText, key);
-                if (span.length) {
-                    NSRange cd = [span rangeOfString:@":"];
-                    NSString *head = cd.location != NSNotFound
-                        ? [span substringToIndex:cd.location] : nil;
-                    if (head.length) {
-                        [rules addObject:@{
-                            @"name": [NSString stringWithFormat:@"%@ 置 false", key],
-                            @"url": pattern ?: @"", @"method": @"*", @"enabled": @YES,
-                            @"respBodyFind": span,
-                            @"respBodyReplace": [head stringByAppendingString:@":false"],
-                        }];
-                    }
-                }
+                [rules addObject:@{
+                    @"name": [NSString stringWithFormat:@"%@ 置 false", key],
+                    @"url": pattern ?: @"", @"method": @"*", @"enabled": @YES,
+                    @"respJSONSet": @{ path: @NO },
+                }];
             }
-            // 数组 —— 置空。前提是原地文本不超过 400 字（否则会拖慢替换）
+            // 数组 —— 按路径置空；不依赖当前响应原文，数组内容变化后仍生效
             if ([type isEqualToString:@"数组"]) {
-                NSString *span = FCSpanForKey(bodyText, key);
-                if (span.length && [span hasSuffix:@"]"]) {
-                    NSString *repl = [NSString stringWithFormat:@"\"%@\":[]", key];
-                    if (span.length > repl.length) {
-                        [rules addObject:@{
-                            @"name": [NSString stringWithFormat:@"%@ 清空", key],
-                            @"url": pattern ?: @"", @"method": @"*", @"enabled": @YES,
-                            @"respBodyFind": span, @"respBodyReplace": repl,
-                        }];
-                    }
-                }
+                [rules addObject:@{
+                    @"name": [NSString stringWithFormat:@"%@ 清空", key],
+                    @"url": pattern ?: @"", @"method": @"*", @"enabled": @YES,
+                    @"respJSONSet": @{ path: @[] },
+                }];
             }
         }
     } else if (rec.respBody.length) {
@@ -470,18 +473,20 @@ FCNetAnalysis *FCNetAnalyzeRecord(FCNetRecord *rec) {
     else                 a.verdict = @"未发现广告特征";
     [rep appendFormat:@"判定：%@\n", a.verdict];
 
-    // ---------- 兜底建议：阻断 ----------
-    [rules addObject:@{
-        @"name": @"阻断此接口",
-        @"url": pattern ?: @"",
-        @"method": rec.method.length ? rec.method : @"*",
-        @"block": @YES, @"enabled": @YES,
-    }];
+    // ---------- 兜底建议：阻断（仅在达到可疑阈值时生成） ----------
+    if (total >= 3) {
+        [rules addObject:@{
+            @"name": @"阻断此接口",
+            @"url": pattern ?: @"",
+            @"method": rec.method.length ? rec.method : @"*",
+            @"block": @YES, @"enabled": @YES,
+        }];
+    }
 
     // ---------- 建议清单 ----------
     [rep appendString:@"\n▍建议动作\n"];
-    if (rules.count == 1) {
-        [rep appendString:@"（没找到可精确改写的开关，只剩阻断）\n"];
+    if (!rules.count) {
+        [rep appendString:@"（没找到可自动改写的字段，也未达到阻断阈值）\n"];
     }
     for (NSUInteger i = 0; i < rules.count; i++) {
         [rep appendFormat:@"%lu. %@\n", (unsigned long)(i + 1),
@@ -555,9 +560,6 @@ static NSInteger FCScoreRecordQuick(FCNetRecord *rec, NSString *pattern,
         return (x > y) ? NSOrderedAscending : NSOrderedDescending;
     }];
 
-    NSString *bodyText = [[NSString alloc] initWithData:rec.respBody encoding:NSUTF8StringEncoding];
-    if (!bodyText.length) return total;
-
     NSMutableSet *done = [NSMutableSet set];
     NSUInteger made = 0;
     for (NSDictionary *node in hot) {
@@ -565,22 +567,16 @@ static NSInteger FCScoreRecordQuick(FCNetRecord *rec, NSString *pattern,
         NSString *key = node[@"key"];
         NSString *type = node[@"type"];
         NSString *sample = node[@"sample"];
-        if (!key.length || [done containsObject:key]) continue;
-        [done addObject:key];
+        NSString *path = node[@"path"];
+        if (!key.length || !path.length || [done containsObject:path]) continue;
+        [done addObject:path];
 
         // ① 开关类：原值是 true（JSON 里 NSNumber 的 description 是 "1"）
         if ([type isEqualToString:@"值"] && [sample isEqualToString:@"1"]) {
-            NSString *span = FCSpanForKey(bodyText, key);
-            if (!span.length) continue;
-            NSRange cd = [span rangeOfString:@":"];
-            if (cd.location == NSNotFound) continue;
-            NSString *head = [span substringToIndex:cd.location];
-            if (!head.length) continue;
             [rulesOut addObject:@{
                 @"name": [NSString stringWithFormat:@"%@ 关掉", key],
                 @"url": pattern ?: @"", @"method": @"*", @"enabled": @YES,
-                @"respBodyFind": span,
-                @"respBodyReplace": [head stringByAppendingString:@":false"],
+                @"respJSONSet": @{ path: @NO },
             }];
             if (whyOut) [whyOut addObject:[NSString stringWithFormat:@"%@ 是开着的", key]];
             made++;
@@ -588,14 +584,10 @@ static NSInteger FCScoreRecordQuick(FCNetRecord *rec, NSString *pattern,
         }
         // ② 列表类：整段置空 —— 广告内容基本都在这种数组里
         if ([type isEqualToString:@"数组"]) {
-            NSString *span = FCSpanForKey(bodyText, key);
-            if (!span.length || ![span hasSuffix:@"]"]) continue;
-            NSString *repl = [NSString stringWithFormat:@"\"%@\":[]", key];
-            if (span.length <= repl.length) continue;
             [rulesOut addObject:@{
                 @"name": [NSString stringWithFormat:@"%@ 清空", key],
                 @"url": pattern ?: @"", @"method": @"*", @"enabled": @YES,
-                @"respBodyFind": span, @"respBodyReplace": repl,
+                @"respJSONSet": @{ path: @[] },
             }];
             if (whyOut) [whyOut addObject:[NSString stringWithFormat:@"%@ 里有内容", key]];
             made++;
@@ -676,8 +668,13 @@ FCNetGlobalAnalysis *FCNetAnalyzeAllRecords(void) {
         if (st.score <= 0) continue;
         for (NSDictionary *r in st.rules) {
             if (rules.count >= FC_GLOBAL_MAX_RULES) break;
-            NSString *s = [NSString stringWithFormat:@"%@|%@|%@",
-                           r[@"url"] ?: @"", r[@"respBodyFind"] ?: @"", r[@"name"] ?: @""];
+            NSDictionary *js = [r[@"respJSONSet"] isKindOfClass:[NSDictionary class]]
+                ? r[@"respJSONSet"] : nil;
+            NSString *jp = js.count ? [[js.allKeys sortedArrayUsingSelector:@selector(compare:)]
+                                       componentsJoinedByString:@","] : @"";
+            NSString *s = [NSString stringWithFormat:@"%@|%@|%@|%@",
+                           r[@"url"] ?: @"", r[@"respBodyFind"] ?: @"",
+                           jp, r[@"name"] ?: @""];
             if ([sig containsObject:s]) continue;
             [sig addObject:s];
             [rules addObject:r];
@@ -712,7 +709,7 @@ FCNetGlobalAnalysis *FCNetAnalyzeAllRecords(void) {
     for (FCNetGroupStat *st in stats) {
         if (st.score <= 0 || shown >= 5) break;
         shown++;
-        NSString *u = st.sample;
+        NSString *u = FCNetMaskSensitiveText(st.sample ?: @"");
         if (u.length > 78) u = [[u substringToIndex:78] stringByAppendingString:@"…"];
         [rep appendFormat:@"%ld分 ×%lu  %@\n", (long)st.score, (unsigned long)st.hits, u];
         if (st.why.length) [rep appendFormat:@"  ↳ %@\n", st.why];

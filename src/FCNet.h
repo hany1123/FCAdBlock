@@ -1,5 +1,5 @@
 //
-//  FCNet.h —— 进程内网络取证 / 重写 / 拦截（v52）
+//  FCNet.h —— 进程内网络取证 / 重写 / 拦截（v57）
 //
 //  为什么能在进程内看到明文：dylib 注入在目标 App 的进程里，TLS 早就在这个进程内解完了，
 // 我们看到的是「解密之后、加密之前」的数据。所以不需要装证书、不需要代理，
@@ -143,5 +143,11 @@ NSInteger FCNetUrlSuspectScore(NSString * _Nullable url);
 
 // 启动时调一次：恢复开关状态、装好 NSURLProtocol
 void FCNetBootstrap(void);
+
+// v57：敏感信息脱敏（UI / 剪贴板用；规则匹配仍使用原始记录）。
+// 覆盖 Authorization / Cookie / Set-Cookie / Proxy-Authorization 等头，
+// 以及 URL query / JSON / 表单里的 token、session、password 等字段。
+NSString *FCNetMaskSensitiveText(NSString * _Nullable text);
+NSDictionary<NSString *, NSString *> *FCNetMaskHeaders(NSDictionary<NSString *, NSString *> * _Nullable headers);
 
 NS_ASSUME_NONNULL_END

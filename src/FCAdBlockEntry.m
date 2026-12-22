@@ -1,5 +1,5 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v52（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v57（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
 //  v52 相对 v51（老大原话：「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app
 //  的框架写死；另外把通过网络接口抓包的功能进行加强…可以对数据进行重写、请求拦截等各种操作」）
@@ -552,6 +552,8 @@ static NSArray<NSString *> *FCUserRules(void);
 static void FCSetUserRules(NSArray *rules);
 static NSString *FCJSSafe(NSString *s);
 static NSString *FCBuildInjectionJS(void);
+static NSArray<NSString *> *FCBuiltinAdKeys(void);
+static BOOL FCBuiltinEnabled(void);
 static void FCApplyNativeRules(void);
 static void FCInjectWebViews(BOOL force);
 static void FCPickAtPoint(CGPoint p);
@@ -590,11 +592,11 @@ static NSString *FCTemplateNameOfView(UIView *v);              // v50：pos 规�
 #pragma mark - H5 脚本模板
 
 static NSString * const FCJSAdCardsTemplate =
-@"(function(){var W=window;W.__fcadUserRules=%@;"
+@"(function(){var W=window;W.__fcadUserRules=%@;W.__fcadBuiltin=%@;"
 // v13：版本号——规则/词表热更新时必须重建 sweep（闭包里的 K 是旧词表，幂等 return 会让它永不更新）
-"if(W.__fcadLoaded&&W.__fcadVer===56){if(W.__fcadSweep){W.__fcadSweep();}return;}"
-"W.__fcadLoaded=1;W.__fcadVer=56;W.__fcadHits=0;"
-"var K=['百元券包','100元寄件券包','寄件券包','限量1折','限量2折','限量7折','寄件省钱卡','查价领返现','换季洗羽绒','换季洗','洗护券','5元立减券','69.9元','马上抢','立即抢购','9.9洗衣','领福利','立省30','顺丰专享券包'];"
+"if(W.__fcadLoaded&&W.__fcadVer===57){if(W.__fcadSweep){W.__fcadSweep();}return;}"
+"W.__fcadLoaded=1;W.__fcadVer=57;W.__fcadHits=0;W.__fcadHidden=W.__fcadHidden||[];"
+"var K=W.__fcadBuiltin||[];"
 "function keys(e){var a=[];function add(s){if(s&&(''+s).length>=2&&a.indexOf(''+s)<0)a.push(''+s);}"
 "add((e.innerText||e.textContent||'').trim());"
 "if(e.getAttribute){add(e.getAttribute('alt'));add(e.getAttribute('aria-label'));"
@@ -625,16 +627,24 @@ static NSString * const FCJSAdCardsTemplate =
 "if(t&&t.indexOf(a)>=0)return true;"
 "for(var j=0;j<ks.length;j++){if(ks[j].indexOf(a)>=0)return true;}}"
 "return false;}"
-"function sweep(){var all=document.querySelectorAll('div,li,a,section,article,img,span');"
-"for(var i=0;i<all.length;i++){var e=all[i];if(!e||e.__fcadDone)continue;"
+"var H=W.__fcadHidden;"
+"function hide(e){if(!e||e.nodeType!==1)return;if(!e.__fcadHiddenByUs){e.__fcadOrigDisplay=e.style.getPropertyValue('display');e.__fcadOrigPriority=e.style.getPropertyPriority('display');e.__fcadHiddenByUs=1;H.push(e);}e.style.setProperty('display','none','important');}"
+"function restore(e){if(!e||!e.__fcadHiddenByUs)return;if(e.__fcadOrigDisplay){e.style.setProperty('display',e.__fcadOrigDisplay,e.__fcadOrigPriority||'');}else{e.style.removeProperty('display');}e.__fcadHiddenByUs=0;}"
+"W.__fcadHide=hide;W.__fcadRestore=restore;"
+"function sweep(){var i;"
+// v57：先撤销不再命中当前规则的隐藏节点——删规则/清规则后页面自动恢复
+"for(i=H.length-1;i>=0;i--){var h=H[i];if(!h||!h.isConnected){H.splice(i,1);continue;}if(!hit(h)){restore(h);H.splice(i,1);}}"
+"var all=document.querySelectorAll('div,li,a,section,article,img,span');"
+"for(i=0;i<all.length;i++){var e=all[i];if(!e||e.__fcadHiddenByUs)continue;"
 "if(!hit(e))continue;"
 "var t=e;for(var k=0;k<2;k++){var p=t.parentElement;if(!p||p===document.body)break;"
 "var pr=p.getBoundingClientRect();var tr=t.getBoundingClientRect();"
 "if(tr.height>0&&pr.height<=tr.height*1.6&&pr.width<=window.innerWidth*0.96){t=p;}else{break;}}"
 "var r=t.getBoundingClientRect();if(r.height>window.innerHeight*0.6){continue;}"
-"t.style.setProperty('display','none','important');t.__fcadDone=1;W.__fcadHits=W.__fcadHits+1;}}"
+"hide(t);}"
+"var n=0;for(i=0;i<H.length;i++){if(H[i]&&H[i].isConnected)n++;}W.__fcadHits=n;}"
 "W.__fcadSweep=sweep;sweep();"
-"if(document.documentElement&&!W.__fcadOb){W.__fcadOb=new MutationObserver(function(){sweep();});"
+"if(document.documentElement&&!W.__fcadOb){var tm=0;W.__fcadOb=new MutationObserver(function(){if(tm)return;tm=setTimeout(function(){tm=0;sweep();},120);});"
 "W.__fcadOb.observe(document.documentElement,{childList:true,subtree:true});}})();";
 
 static NSString * const FCPickJSFmt =
@@ -673,7 +683,7 @@ static NSString * const FCPickJSFmt =
 "if(ix>1)s+=':nth-of-type('+ix+')';a.unshift(s);p=p.parentElement;}"
 "return a.join(' > ');}"
 "var sel=cssel(t);if(sel&&sel.length>2)add('sel:'+sel);"
-"t.style.setProperty('display','none','important');t.__fcadDone=1;"
+"if(window.__fcadHide){window.__fcadHide(t);}else{t.style.setProperty('display','none','important');t.__fcadDone=1;}"
 "return Math.round(r.left)+','+Math.round(r.top)+','+Math.round(r.width)+','+Math.round(r.height)+'|'+out.join('|');})();";
 
 #pragma mark - 用户规则持久化
@@ -689,6 +699,21 @@ static NSString *FCRulesFilePath(void) {
 // v7：系统通用类黑名单——这些类作规则会命中整页控件，造成「页面被吃掉」
 static BOOL FCIsUnsafeClassRule(NSString *rule) {
     if (rule.length < 2) return YES;
+    // v57：cls: 前缀也要校验实际类名——旧实现直接放行，cls:UILabel / cls:UIView
+    // 这类会隐藏整页控件的规则可以绕过检查。
+    if ([rule hasPrefix:@"cls:"]) {
+        NSString *name = [rule substringFromIndex:4];
+        if (name.length < 2) return YES;
+        if ([name hasPrefix:@"UI"] || [name hasPrefix:@"NS"] || [name hasPrefix:@"_UI"]) return YES;
+        static NSSet<NSString *> *generic = nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ generic = [NSSet setWithArray:@[
+            @"Cell", @"View", @"Label", @"Image", @"Button", @"Stack",
+            @"Content", @"Container", @"Wrapper", @"Control", @"Window",
+        ]]; });
+        if ([generic containsObject:name]) return YES;
+        return NO;
+    }
     // v24：全屏 pos 规则判危险——真机残留 pos:0,0,1,1 曾导致点中根容器→整页黑屏。
     // 覆盖 ≥90% 屏宽的 pos 规则毫无去广告价值（不可能有广告占满整屏），一律拒绝+自愈清除。
     if ([rule hasPrefix:@"pos:"]) {
@@ -697,7 +722,7 @@ static BOOL FCIsUnsafeClassRule(NSString *rule) {
         return NO;
     }
     if ([rule hasPrefix:@"#"] || [rule hasPrefix:@"."] || [rule hasPrefix:@"img:"] ||
-        [rule hasPrefix:@"cls:"] || [rule hasPrefix:@"sel:"] ||
+        [rule hasPrefix:@"sel:"] ||
         [rule hasPrefix:@"path:"]) return NO;   // v52：结构指纹是用户点选产物，不按 class 规则检查
     // 只把「首字母大写、纯字母」的串当作 class 规则来检查
     unichar h = [rule characterAtIndex:0];
@@ -785,11 +810,16 @@ static void FCSanitizeRulesOnce(void) {
     }
 }
 
+static BOOL FCRuleIsJunk(NSString *rule);
+
 static void FCSetUserRules(NSArray *rules) {
     NSMutableArray *clean = [NSMutableArray array];
     for (NSString *s in rules) {
         NSString *v = FCJSSafe(s);
-        if (v.length >= 2 && ![clean containsObject:v]) [clean addObject:v];
+        if (v.length < 2) continue;
+        // v57：所有写入路径统一校验，规则面板保存也不能绕过危险/垃圾规则检查
+        if (FCIsUnsafeClassRule(v) || FCRuleIsJunk(v)) continue;
+        if (![clean containsObject:v]) [clean addObject:v];
     }
     [[NSUserDefaults standardUserDefaults] setObject:clean forKey:FCUserRulesKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -863,7 +893,13 @@ static NSString *FCBuildInjectionJS(void) {
     NSMutableString *rjs = [NSMutableString stringWithString:@"["];
     for (NSString *s in FCUserRules()) [rjs appendFormat:@"'%@',", FCJSSafe(s)];
     [rjs appendString:@"]"];
-    return [NSString stringWithFormat:FCJSAdCardsTemplate, rjs];
+    // v57：内置词表按 App 隔离——只有对应规则包才注入，其它 App 传空数组
+    NSMutableString *bjs = [NSMutableString stringWithString:@"["];
+    if (FCBuiltinEnabled()) {
+        for (NSString *s in FCBuiltinAdKeys()) [bjs appendFormat:@"'%@',", FCJSSafe(s)];
+    }
+    [bjs appendString:@"]"];
+    return [NSString stringWithFormat:FCJSAdCardsTemplate, rjs, bjs];
 }
 
 #pragma mark - 运行计数
@@ -1227,7 +1263,6 @@ static BOOL FCTextsAreSplash(NSArray<NSString *> *texts) {
     for (NSString *raw in texts) {
         NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if ([s containsString:@"摇动或点击"]) return YES;
-        if ([s containsString:@"跳转详情页"]) return YES;
         if ([s containsString:@"点击查看详情"] && [s containsString:@"第三方"]) return YES;
         if ([s hasPrefix:@"跳过"] && s.length <= 8)
             for (NSUInteger i = 2; i < s.length; i++) {
@@ -1401,7 +1436,7 @@ static NSString *FCPickRuleText(UIView *root) {
 
 static NSMapTable<UIViewController *, NSNumber *> *gFCAttempts = nil;
 
-static UIControl *FCFindCloseControl(UIView *root, CGFloat screenW) {
+static UIControl *FCFindCloseControl(UIView *root, CGFloat screenW, BOOL allowGeometry) {
     if (!root) return nil;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:root];
     UIControl *topRight = nil; NSUInteger idx = 0;
@@ -1416,7 +1451,7 @@ static UIControl *FCFindCloseControl(UIView *root, CGFloat screenW) {
             if ([low containsString:@"关闭"] || [low containsString:@"跳过"] ||
                 [low containsString:@"close"] || [low containsString:@"skip"] ||
                 [both containsString:@"×"] || [both containsString:@"✕"]) return c;
-            if (!topRight && c.enabled && !c.hidden) {
+            if (allowGeometry && !topRight && c.enabled && !c.hidden) {
                 CGRect r = [c convertRect:c.bounds toView:nil];
                 if (r.origin.x > screenW - 150 && r.origin.y < 160 &&
                     r.size.width >= 12 && r.size.width <= 80 &&
@@ -1428,10 +1463,10 @@ static UIControl *FCFindCloseControl(UIView *root, CGFloat screenW) {
     return topRight;
 }
 
-static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash) {
+static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash, BOOL allowGeometry) {
     CGFloat sw = [UIScreen mainScreen].bounds.size.width;
     UIView *root = vc.view ?: w;
-    UIControl *c = FCFindCloseControl(root, sw);
+    UIControl *c = FCFindCloseControl(root, sw, allowGeometry);
     if (c && c.enabled && !c.hidden) {
         [c sendActionsForControlEvents:UIControlEventTouchUpInside];
         if (isSplash) gFCSplashHits++;
@@ -1835,7 +1870,7 @@ static IMP FCOrigRowIMPFor(id self, SEL sel) {
 // 替换实现：只有「这个表 + 这个 indexPath」被点名过才返回 0，其它一律交还原实现。
 // 这样即使多个页面共用同一个 delegate 类也不会被误伤。
 static CGFloat FCRowHeightTrampoline(id self, SEL _cmd, UITableView *tv, NSIndexPath *ip) {
-    if (FCRowIsMarked(tv, ip)) return 0.0;
+    if (FCSystemHookOn() && FCRowIsMarked(tv, ip)) return 0.0;
     IMP orig = FCOrigRowIMPFor(self, _cmd);
     if (!orig) return UITableViewAutomaticDimension;
     return ((CGFloat (*)(id, SEL, UITableView *, NSIndexPath *))orig)(self, _cmd, tv, ip);
@@ -1870,7 +1905,7 @@ static BOOL FCIsSystemClassName(NSString *n) {
 // systemLayoutSizeFittingSize:withHorizontalFittingPriority:verticalFittingPriority: 算出来。
 // 被我们点名的 cell 直接返回高度 0，行就塌了（不依赖 delegate 实现 heightForRow）。
 static CGSize FCRowSizeTrampoline(id self, SEL _cmd, CGSize size, float hp, float vp) {
-    if (gFCRowZeroCells && [gFCRowZeroCells containsObject:self]) {
+    if (FCSystemHookOn() && gFCRowZeroCells && [gFCRowZeroCells containsObject:self]) {
         return CGSizeMake(size.width, 0);   // 被点名的行：高度算成 0，行自然塌掉
     }
     IMP orig = FCOrigRowIMPFor(self, _cmd);
@@ -1976,6 +2011,8 @@ static void FCHookRowHeightSel(Class cls, SEL sel) {
 
 // 把一个 cell 的所在行登记为「高度 0」，并装上代理钩子 + 触发一次重排。
 static void FCMarkRowZero(UIView *cell) {
+    // v57：系统 hook 关闭时不登记，避免开关关闭后仍改行高；下次开启需重新点选。
+    if (!FCSystemHookOn()) return;
     if (!cell) return;
     UITableViewCell *rc = [cell isKindOfClass:[UITableViewCell class]]
         ? (UITableViewCell *)cell : FCEnclosingRowCell(cell);
@@ -2224,6 +2261,11 @@ static void FCUnmarkRowZero(UIView *cell) {
 
 // 每轮校验：行号对应的 cell 换人了（数据刷新/复用）就撤销登记，防止把正常行压成 0。
 static void FCPruneRowMarks(void) {
+    if (!FCSystemHookOn()) {
+        if (gFCRowMarks.count) [gFCRowMarks removeAllObjects];
+        if (gFCRowZeroCells.count) [gFCRowZeroCells removeAllObjects];
+        return;
+    }
     if (!gFCRowMarks || !gFCRowMarks.count) return;
     NSMutableArray *deadTables = [NSMutableArray array];
     // v49：key 可能是 UITableView，也可能是 UICollectionView（首页板块在集合里）。
@@ -2247,6 +2289,28 @@ static void FCPruneRowMarks(void) {
             } @catch (NSException *e) { c = nil; }
             if (!c) continue;                                   // 不在可见区，先留着
             if (![gFCRowZeroCells containsObject:c]) [gone addObject:k];   // 换人了 → 撤销
+        }
+        // v57：清理被复用到其它行/已离屏的 cell，避免旧 cell 继续按 0 高布局。
+        if (gFCRowZeroCells.count) {
+            NSMutableArray *stale = [NSMutableArray array];
+            for (UIView *cell in [gFCRowZeroCells allObjects]) {
+                if (![cell isDescendantOfView:tv]) continue;
+                CGRect cr = [cell convertRect:cell.bounds toView:tv];
+                if (!CGRectIntersectsRect(cr, tv.bounds)) continue;   // 离屏先留着
+                NSIndexPath *cip = nil;
+                @try {
+                    if ([tv isKindOfClass:[UICollectionView class]] &&
+                        [cell isKindOfClass:[UICollectionViewCell class]])
+                        cip = [(UICollectionView *)tv indexPathForCell:(UICollectionViewCell *)cell];
+                    else if ([tv isKindOfClass:[UITableView class]] &&
+                             [cell isKindOfClass:[UITableViewCell class]])
+                        cip = [(UITableView *)tv indexPathForCell:(UITableViewCell *)cell];
+                } @catch (NSException *e) { cip = nil; }
+                NSString *ck = cip ? [NSString stringWithFormat:@"%ld,%ld",
+                                      (long)cip.section, (long)cip.row] : nil;
+                if (!ck || ![s containsObject:ck]) [stale addObject:cell];
+            }
+            for (UIView *cell in stale) [gFCRowZeroCells removeObject:cell];
         }
         if (gone.count) [s minusSet:gone];
         if (!s.count) [deadTables addObject:tv];
@@ -2813,20 +2877,27 @@ static void FCScanOnce(void) {
         if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] || [wc isEqualToString:@"FCDiagWindow"]) continue;
         if ([wc hasPrefix:@"UITextEffects"] || [wc hasPrefix:@"UIRemoteKeyboard"] ||
             [wc hasPrefix:@"_UI"] || [wc isEqualToString:@"_UITouchEffectWindow"]) continue;
-        NSArray *wtexts = FCTextsOf(w);
-        if (FCTextsAreOperationAd(wtexts)) gFCOpEvidence++;
-        BOOL splash = FCTextsAreSplash(wtexts);
-        UIViewController *vc = w.rootViewController; int guard = 0;
+        // v57：窗口级文本只在没有根 VC 或丰巢（内置词表诊断）时才递归收集，
+        // 避免每个窗口/每个 tick 对整棵视图树重复 FCTextsOf（复杂页面接近 O(N²)）。
+        UIViewController *rootVC = w.rootViewController;
+        NSArray *wtexts = nil;
+        if (!rootVC || FCPackForCurrentApp() == FCPackFengchao) {
+            wtexts = FCTextsOf(w);
+            if (FCTextsAreOperationAd(wtexts)) gFCOpEvidence++;
+        }
+        BOOL splash = wtexts ? FCTextsAreSplash(wtexts) : NO;
+        UIViewController *vc = rootVC; int guard = 0;
         while (vc && guard++ < 12) {
             NSString *cls = NSStringFromClass([vc class]);
             NSInteger tried = [[gFCAttempts objectForKey:vc] integerValue];
             if (!FCIsExcludedClass(cls) && tried < 4) {
                 NSArray *vtexts = FCTextsOf(vc.view);
                 BOOL splashVC = FCTextsAreSplash(vtexts);
-                if (FCClassIsAd(cls) || FCTextsAreAd(vtexts) || splashVC || splash) {
+                BOOL adScene = FCClassIsAd(cls) || FCTextsAreAd(vtexts) || splashVC || splash;
+                if (adScene) {
                     gFCEvidences++;
                     [gFCAttempts setObject:@(tried + 1) forKey:vc];
-                    FCCloseAd(vc, w, splash || splashVC);
+                    FCCloseAd(vc, w, splash || splashVC, YES);
                     break;
                 }
             }
@@ -3509,27 +3580,31 @@ static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
         // v29：DX 动态化卡片存模板规则——Deep 档源头 setData: 按此拦截，根治「删了被重绘」
         if (tplName.length) FCAddUserRule([@"tpl:" stringByAppendingString:tplName]);
     }
-    // v18：跳过 webview 私有类(WKContentView 等)，从卡片往上找真正的宿主自定义类
+    // v57：只保存**最具体的目标类**，不再沿祖先链一次存 8 条 cls:（会把整页同类
+    // cell 一起隐藏）；升级到整行/整项时跳过通用 cell 类，优先 tpl:/path:/pos:。
     NSUInteger clsAdded = 0;
-    UIView *curC = card;
-    CGFloat fullW = [UIScreen mainScreen].bounds.size.width;
-    CGFloat fullH = [UIScreen mainScreen].bounds.size.height;
-    for (int depth = 0; curC && depth < 8; depth++) {
-        NSString *c = NSStringFromClass([curC class]);
-        // 排除 webview 及其私有类——否则存下 cls:WKContentView 这类无效规则
-        BOOL webPriv = ([c rangeOfString:@"WK"].location == 0) ||
-                       ([c rangeOfString:@"Web"].location != NSNotFound && [c hasPrefix:@"_"]);
-        BOOL hostClass = ([c rangeOfString:@"."].location != NSNotFound) ||
-            (![c hasPrefix:@"UI"] && ![c hasPrefix:@"NS"] && ![c isEqualToString:@"UIView"]);
-        // v24：不存占屏≥90% 的容器类名——那基本是页面根容器(DXRootView 等)，
-        // 存下来命中即整页消失。真机「领券中心」这类卡片远小于全屏，照常存。
-        CGRect cr = [curC convertRect:curC.bounds toView:nil];
-        BOOL tooBig = cr.size.width >= fullW * 0.90 && cr.size.height >= fullH * 0.90;
-        if (!topProtected && hostClass && !webPriv && !tooBig && c.length >= 6 && !FCIsUnsafeClassRule(c)) {
-            FCAddUserRule([@"cls:" stringByAppendingString:c]);
-            clsAdded++;
+    if (!escalatedToRow && !topProtected) {
+        UIView *curC = card;
+        CGFloat fullW = [UIScreen mainScreen].bounds.size.width;
+        CGFloat fullH = [UIScreen mainScreen].bounds.size.height;
+        for (int depth = 0; curC && depth < 8; depth++) {
+            NSString *c = NSStringFromClass([curC class]);
+            // 排除 webview 及其私有类——否则存下 cls:WKContentView 这类无效规则
+            BOOL webPriv = ([c rangeOfString:@"WK"].location == 0) ||
+                           ([c rangeOfString:@"Web"].location != NSNotFound && [c hasPrefix:@"_"]);
+            BOOL hostClass = ([c rangeOfString:@"."].location != NSNotFound) ||
+                (![c hasPrefix:@"UI"] && ![c hasPrefix:@"NS"] && ![c isEqualToString:@"UIView"]);
+            // 不存占屏≥90% 的容器类名——那基本是页面根容器，存下来命中即整页消失
+            CGRect cr = [curC convertRect:curC.bounds toView:nil];
+            BOOL tooBig = cr.size.width >= fullW * 0.90 && cr.size.height >= fullH * 0.90;
+            NSString *clsRule = [@"cls:" stringByAppendingString:c];
+            if (hostClass && !webPriv && !tooBig && c.length >= 6 && !FCIsUnsafeClassRule(clsRule)) {
+                FCAddUserRule(clsRule);
+                clsAdded = 1;
+                break;
+            }
+            curC = curC.superview;
         }
-        curC = curC.superview;
     }
     // v52：结构指纹——「所在行/项类 > 自身类」。刷新重建后类名可能漂移、坐标必然变，
     // 但「这块内容属于哪种容器」通常稳定，是通用化里最抗变的一维。
@@ -4466,7 +4541,7 @@ static void FCAppendHeightOwnerDiag(void) {
 
 // 异步收集：原生视图树 + 每个 WKWebView 的 DOM 摘要，全部写进诊断文本框
 static void FCFillDiagnose(void) {
-    FCAppendDiagText(@"===== FC 页面诊断 v56 =====");
+    FCAppendDiagText(@"===== FC 页面诊断 v57 =====");
     FCAppendDiagText([NSString stringWithFormat:@"顶层VC: %@", NSStringFromClass([FCHostTopVC() class]) ?: @"-"]);
     NSArray<NSString *> *diagUserRules = FCUserRules();
     FCAppendDiagText([NSString stringWithFormat:@"用户规则 %lu 条 / 内置命中 %lu / 被挡节点 %lu（累计动作 %lu 轮）%@",
@@ -4963,7 +5038,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv56%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv57%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -4975,7 +5050,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv56 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv57 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -4986,7 +5061,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v56"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v57"
                               message:@"选择操作" preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5089,18 +5164,66 @@ static void FCShowActionMenu(void) {
 #pragma mark - B 档：源头拦截宿主自有广告类
 
 #ifdef FC_DEEP_HOOKS
-static id FCVoidStub(id self, SEL _cmd) { return nil; }
+// v57：源头拦截只允许「无参 + void/对象返回」的方法；按 Method 指针保存原 IMP，
+// 暂停/点选冻结时原样转发，避免 BOOL/整型/结构体返回方法被错换成返回 nil 导致崩溃。
+static NSMutableDictionary *gFCDeepOrigIMPs = nil;
+
+static IMP FCDeepOrigIMPFor(id self, SEL sel) {
+    if (!gFCDeepOrigIMPs) return NULL;
+    Method m = class_getInstanceMethod(object_getClass(self), sel);
+    if (!m) return NULL;
+    NSValue *v = gFCDeepOrigIMPs[[NSValue valueWithPointer:(void *)m]];
+    return v ? (IMP)v.pointerValue : NULL;
+}
+
+static id FCDeepObjectStub(id self, SEL _cmd) {
+    if (gFCPaused || gFCPickFreeze) {
+        IMP orig = FCDeepOrigIMPFor(self, _cmd);
+        if (orig) return ((id (*)(id, SEL))orig)(self, _cmd);
+        return nil;
+    }
+    return nil;
+}
+
+static void FCDeepVoidStub(id self, SEL _cmd) {
+    if (gFCPaused || gFCPickFreeze) {
+        IMP orig = FCDeepOrigIMPFor(self, _cmd);
+        if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    }
+}
 
 static void FCSwizzleOwnMethods(NSString *clsName, NSArray<NSString *> *sels) {
     Class c = FCResolveClass(clsName); if (!c) return;
+    if (!gFCDeepOrigIMPs) gFCDeepOrigIMPs = [NSMutableDictionary dictionary];
     for (NSString *selName in sels) {
         SEL s = NSSelectorFromString(selName);
         unsigned int n = 0; Method *list = class_copyMethodList(c, &n);
-        for (unsigned int i = 0; i < n; i++)
-            if (method_getName(list[i]) == s) {
-                method_setImplementation(list[i], (IMP)FCVoidStub);
-                FCLog(@"源头拦截 -[%@ %@]", clsName, selName); break;
+        for (unsigned int i = 0; i < n; i++) {
+            Method m = list[i];
+            if (method_getName(m) != s) continue;
+            NSValue *mkey = [NSValue valueWithPointer:(void *)m];
+            if (gFCDeepOrigIMPs[mkey]) break;   // 已接管
+            const char *enc = method_getTypeEncoding(m);
+            NSMethodSignature *sig = nil;
+            if (enc) {
+                @try { sig = [NSMethodSignature signatureWithObjCTypes:enc]; }
+                @catch (NSException *e) { sig = nil; }
             }
+            if (!sig || sig.numberOfArguments != 2) {
+                FCLog(@"源头拦截跳过 -[%@ %@]：参数签名不匹配", clsName, selName);
+                break;
+            }
+            char ret = [sig methodReturnType][0];
+            if (ret != 'v' && ret != '@') {
+                FCLog(@"源头拦截跳过 -[%@ %@]：返回类型 %c 不安全", clsName, selName, ret);
+                break;
+            }
+            IMP orig = method_getImplementation(m);
+            gFCDeepOrigIMPs[mkey] = [NSValue valueWithPointer:orig];
+            method_setImplementation(m, ret == '@' ? (IMP)FCDeepObjectStub : (IMP)FCDeepVoidStub);
+            FCLog(@"源头拦截 -[%@ %@]", clsName, selName);
+            break;
+        }
         free(list);
     }
 }
@@ -5226,6 +5349,11 @@ static BOOL gFCDeepScanned = NO;   // v31：secondfloor 深扫只做一次，避
 #pragma mark - v40：高度规格 hook（Deep 档）
 
 static void FCHookSetHeightSpec(id self, SEL _cmd, id spec) {
+    // v57：暂停/点选冻结期间放行原实现，避免把页面压成空白而无法点选。
+    if (gFCPaused || gFCPickFreeze) {
+        if (gFCOrigSetHeightSpec) ((void (*)(id, SEL, id))gFCOrigSetHeightSpec)(self, _cmd, spec);
+        return;
+    }
     // v41：重入保护——我们给原 IMP 传 @0 后，若原实现内部又回调本 setter，
     // 没有这道闸就会无限递归（表现为栈爆/随机崩）。重入时一律原样透传。
     static BOOL inHeightHook = NO;
@@ -5255,7 +5383,10 @@ static void FCHookSetHeightSpec(id self, SEL _cmd, id spec) {
 
 static void FCHookSetData(id self, SEL _cmd, id data) {
     // v42：暂停拦截期间一律放行——老大要看到原始页面才能点选广告。
-    if (gFCPaused) { if (gFCOrigSetData) ((void (*)(id, SEL, id))gFCOrigSetData)(self, _cmd, data); return; }
+    if (gFCPaused || gFCPickFreeze) {
+        if (gFCOrigSetData) ((void (*)(id, SEL, id))gFCOrigSetData)(self, _cmd, data);
+        return;
+    }
     // v33：联动拦截——若本实例的 setTemplateItem 已命中 tpl:/内置模板并 return（模板没设），
     // 这里也必须 return，否则数据灌进一个没有模板的半初始化 DXRootView，反而可能异常渲染。
     if (objc_getAssociatedObject(self, &kFCBlockedRoot)) return;
@@ -5288,7 +5419,10 @@ static void FCHookSetTemplate(id self, SEL _cmd, id tpl) {
     NSString *n = FCTplNameFromItem(tpl);
     if (n.length) FCTplBridgePut((UIView *)self, n);
     // v42：暂停拦截期间不拦模板，照常交给 DX 渲染
-    if (gFCPaused) { if (gFCOrigSetTemplate) ((void (*)(id, SEL, id))gFCOrigSetTemplate)(self, _cmd, tpl); return; }
+    if (gFCPaused || gFCPickFreeze) {
+        if (gFCOrigSetTemplate) ((void (*)(id, SEL, id))gFCOrigSetTemplate)(self, _cmd, tpl);
+        return;
+    }
     @try { FCProbeRecord(@"DXRootView.setTemplateItem", tpl); } @catch (NSException *e) { }
     // v33 关键修复：88 横幅等卡片的模板名只在 setTemplateItem: 出现，setData: 数据里是空模板，
     // 所以 v29~v32 只拦 setData 时日志显示「源头拦截命中」但横幅照常完整渲染。
@@ -5312,13 +5446,32 @@ static void FCHookSetViewModel(id self, SEL _cmd, id vm) {
     if (gFCOrigSetViewModel) ((void (*)(id, SEL, id))gFCOrigSetViewModel)(self, _cmd, vm);
 }
 
+// v57：setter hook 统一验签——必须是 (self, _cmd, id) 且返回 void。
+static BOOL FCMethodAcceptsOneObjectArg(Method m) {
+    if (!m) return NO;
+    const char *enc = method_getTypeEncoding(m);
+    if (!enc) return NO;
+    NSMethodSignature *sig = nil;
+    @try { sig = [NSMethodSignature signatureWithObjCTypes:enc]; }
+    @catch (NSException *e) { sig = nil; }
+    if (!sig || sig.numberOfArguments != 3) return NO;
+    if ([sig methodReturnType][0] != 'v') return NO;
+    return [sig getArgumentTypeAtIndex:2][0] == '@';
+}
+
 static void FCInstallProbeHooks(void) {
     Class root = NSClassFromString(@"DXRootView");
     if (root) {
         Method m = FCOwnMethod(root, @"setData:");
-        if (m) { gFCOrigSetData = method_getImplementation(m); method_setImplementation(m, (IMP)FCHookSetData); }
+        if (FCMethodAcceptsOneObjectArg(m)) {
+            gFCOrigSetData = method_getImplementation(m);
+            method_setImplementation(m, (IMP)FCHookSetData);
+        }
         Method t = FCOwnMethod(root, @"setTemplateItem:");
-        if (t) { gFCOrigSetTemplate = method_getImplementation(t); method_setImplementation(t, (IMP)FCHookSetTemplate); }
+        if (FCMethodAcceptsOneObjectArg(t)) {
+            gFCOrigSetTemplate = method_getImplementation(t);
+            method_setImplementation(t, (IMP)FCHookSetTemplate);
+        }
         // v40：高度规格 setter——把被拦运营位的高度从布局源头置 0
         Method hs = FCOwnMethod(root, @"setOriginalHeightSpec:");
         // v41：先验签名，参数必须是对象(@)。万一宿主把它写成 C 结构体（CGSize/WXLength 传值），
@@ -5327,7 +5480,9 @@ static void FCInstallProbeHooks(void) {
         gFCHeightSetEnc = hsEnc ? [NSString stringWithUTF8String:hsEnc] : nil;
         NSMethodSignature *hsSig = nil;
         if (hsEnc) { @try { hsSig = [NSMethodSignature signatureWithObjCTypes:hsEnc]; } @catch (NSException *e) { } }
-        BOOL hsOK = (hsSig && hsSig.numberOfArguments >= 3 && [hsSig getArgumentTypeAtIndex:2][0] == '@');
+        BOOL hsOK = (hsSig && hsSig.numberOfArguments == 3 &&
+                     [hsSig methodReturnType][0] == 'v' &&
+                     [hsSig getArgumentTypeAtIndex:2][0] == '@');
         if (hs && hsOK) {
             gFCOrigSetHeightSpec = method_getImplementation(hs);
             method_setImplementation(hs, (IMP)FCHookSetHeightSpec);
@@ -5338,7 +5493,10 @@ static void FCInstallProbeHooks(void) {
     Class cell = NSClassFromString(@"DXScrollerLayoutCell");
     if (cell) {
         Method m = FCOwnMethod(cell, @"setViewModel:");
-        if (m) { gFCOrigSetViewModel = method_getImplementation(m); method_setImplementation(m, (IMP)FCHookSetViewModel); }
+        if (FCMethodAcceptsOneObjectArg(m)) {
+            gFCOrigSetViewModel = method_getImplementation(m);
+            method_setImplementation(m, (IMP)FCHookSetViewModel);
+        }
     }
     FCLog(@"v28 源头取证钩子 root=%d cell=%d", root != nil, cell != nil);
 }
@@ -5372,7 +5530,7 @@ static void FCInstallDeepHooks(void) {
 __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
-        FCLog(@"v56 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v57 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面
@@ -5400,17 +5558,17 @@ static void FCAdBlockInit(void) {
                     FCLog(@"前台激活：强制重扫完成，规则 %lu 条", (unsigned long)FCUserRules().count);
                 });
             }];
-            // v16：修「进页面闪一下才消失」——fast 从 8 秒(80次)延到 120 秒(1200次)，
-            // slow 从 0.30s→0.12s；页面切换通知立即补扫，把可见窗口压到 ≈0.1s。
+            // v57：降低扫描频率（原 fast 0.08s + slow 0.12s 叠加约 20 次/秒，复杂页面卡顿）。
+            // 页面切换通知仍会立即补扫，首屏可见窗口仍能压到 ≈0.1s。
             __block NSInteger fastTicks = 0;
-            NSTimer *fast = [NSTimer scheduledTimerWithTimeInterval:0.08 repeats:YES
+            NSTimer *fast = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES
                               block:^(NSTimer *t){ FCScanOnce(); if (++fastTicks > 1200) [t invalidate]; }];
             [[NSRunLoop mainRunLoop] addTimer:fast forMode:NSRunLoopCommonModes];
             __block NSInteger slowTicks = 0;
-            NSTimer *slow = [NSTimer scheduledTimerWithTimeInterval:0.12 repeats:YES
+            NSTimer *slow = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES
                               block:^(NSTimer *t){
                 FCScanOnce();
-                if (++slowTicks % 8 == 0) FCInjectWebViews(NO);
+                if (++slowTicks % 4 == 0) FCInjectWebViews(NO);
                 FCUpdateBadge();
             }];
             [[NSRunLoop mainRunLoop] addTimer:slow forMode:NSRunLoopCommonModes];

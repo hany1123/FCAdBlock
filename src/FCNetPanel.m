@@ -1,5 +1,5 @@
 //
-//  FCNetPanel.m —— 网络抓包分析面板（v52）
+//  FCNetPanel.m —— 网络抓包分析面板（v57）
 //
 //  UI 结构（单窗口、两级视图，不引入导航栈，避免和宿主 App 的导航打架）：
 //    ┌ 顶部条：关闭 | 采集开关 | 清空 | 规则 | 复制全部
@@ -97,9 +97,10 @@ static NSString *FCNetSizeText(NSUInteger n) {
 
 static NSString *FCNetHeadersText(NSDictionary *h) {
     if (![h isKindOfClass:[NSDictionary class]] || !h.count) return @"(无)";
-    NSArray *keys = [[h allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    NSDictionary *masked = FCNetMaskHeaders(h);
+    NSArray *keys = [[masked allKeys] sortedArrayUsingSelector:@selector(compare:)];
     NSMutableString *s = [NSMutableString string];
-    for (NSString *k in keys) [s appendFormat:@"%@: %@\n", k, h[k]];
+    for (NSString *k in keys) [s appendFormat:@"%@: %@\n", k, masked[k]];
     return s.length ? s : @"(无)";
 }
 
@@ -120,16 +121,16 @@ static NSString *FCNetBodyText(NSData *d) {
                                                                error:nil];
             if (pretty) {
                 NSString *ps = [[NSString alloc] initWithData:pretty encoding:NSUTF8StringEncoding];
-                if (ps.length) return ps;
+                if (ps.length) return FCNetMaskSensitiveText(ps);
             }
         }
     }
-    return s;
+    return FCNetMaskSensitiveText(s);
 }
 
 static NSString *FCNetDetailText(FCNetRecord *r) {
     NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"%@  %@\n", r.method, r.url ?: @"-"];
+    [s appendFormat:@"%@  %@\n", r.method, FCNetMaskSensitiveText(r.url ?: @"-")];
     [s appendFormat:@"状态 %ld   耗时 %.0fms   来源 %@   时间 %@\n",
         (long)r.status, r.cost * 1000, r.source ?: @"-",
         [NSDateFormatter localizedStringFromDate:r.date dateStyle:NSDateFormatterNoStyle
@@ -523,7 +524,8 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
 - (void)fcCopyAll {
     NSMutableString *s = [NSMutableString string];
     for (FCNetRecord *r in self.rows) {
-        [s appendFormat:@"%@ %@ -> %ld (%.0fms)\n", r.method, r.url, (long)r.status, r.cost * 1000];
+        [s appendFormat:@"%@ %@ -> %ld (%.0fms)\n", r.method,
+         FCNetMaskSensitiveText(r.url ?: @""), (long)r.status, r.cost * 1000];
     }
     [UIPasteboard generalPasteboard].string = s.length ? s : @"(无记录)";
     [self toast:@"已复制全部 URL"];
@@ -623,6 +625,22 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
         [self fcPresent:ac];
         return;
     }
+    // v57：过滤已存在规则，提示与 toast 都显示真实新增数量
+    NSArray<NSDictionary *> *existing = FCNetRules();
+    NSMutableArray<NSDictionary *> *toAdd = [NSMutableArray array];
+    for (NSDictionary *r in rules) if (![existing containsObject:r]) [toAdd addObject:r];
+    if (!toAdd.count) {
+        UIAlertController *ac = [UIAlertController
+            alertControllerWithTitle:@"这些规则已经处理过"
+            message:@"当前建议对应的规则已经在规则表里，无需重复添加。\n"
+                     @"如果效果不对，可以进「规则」删掉后重新分析。"
+            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
+        [self fcPresent:ac];
+        [self.applyBtn setTitle:@"已处理" forState:UIControlStateNormal];
+        self.applyBtn.enabled = NO;
+        return;
+    }
 
     UIAlertController *ac = [UIAlertController
         alertControllerWithTitle:@"一键处理"
@@ -630,17 +648,17 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
                  @"会把 %lu 处广告开关/列表改成关闭。\n\n"
                  @"只关开关，不断接口——最坏结果是某块内容空着，不会白屏。\n"
                  @"随时可以在「规则」里删掉，删了就立刻恢复。",
-                 (unsigned long)rules.count]
+                 (unsigned long)toAdd.count]
         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"开始处理" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){
-                     for (NSDictionary *r in rules) FCNetAddRule(r);
+                     for (NSDictionary *r in toAdd) FCNetAddRule(r);
                      [self.applyBtn setTitle:@"已处理" forState:UIControlStateNormal];
                      self.applyBtn.enabled = NO;
                      [self toast:[NSString stringWithFormat:
                                   @"已关闭 %lu 处 · 回 App 刷新看效果",
-                                  (unsigned long)rules.count]];
+                                  (unsigned long)toAdd.count]];
                  }]];
     [self fcPresent:ac];
 }
@@ -681,18 +699,25 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
         NSDictionary *rule = rules[i];
         NSString *title = FCNetRuleExplain(rule);
         if (title.length > 56) title = [[title substringToIndex:56] stringByAppendingString:@"…"];
-        [ac addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+        BOOL isBlock = [rule[@"block"] boolValue];
+        [ac addAction:[UIAlertAction actionWithTitle:title
+                                              style:(isBlock ? UIAlertActionStyleDestructive
+                                                             : UIAlertActionStyleDefault)
             handler:^(UIAlertAction *a){
                 FCNetAddRule(rule);
                 [self toast:@"已添加该规则"];
             }]];
     }
-    if (rules.count > 1) {
-        [ac addAction:[UIAlertAction actionWithTitle:@"全部添加" style:UIAlertActionStyleDestructive
+    // v57：批量添加排除阻断类规则（阻断可能让页面缺块/白屏，必须逐条明确选择）
+    NSMutableArray<NSDictionary *> *safeRules = [NSMutableArray array];
+    for (NSDictionary *rule in rules) if (![rule[@"block"] boolValue]) [safeRules addObject:rule];
+    if (safeRules.count > 1) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"全部添加（不含阻断）"
+                                              style:UIAlertActionStyleDefault
             handler:^(UIAlertAction *a){
-                for (NSDictionary *rule in rules) FCNetAddRule(rule);
+                for (NSDictionary *rule in safeRules) FCNetAddRule(rule);
                 [self toast:[NSString stringWithFormat:@"已添加 %lu 条规则",
-                             (unsigned long)rules.count]];
+                             (unsigned long)safeRules.count]];
             }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -1105,12 +1130,13 @@ BOOL FCNetPanelVisible(void) {
 }
 
 void FCNetRefreshPanelIfVisible(void) {
-    if (!gNetWin || gNetWin.hidden || !gNetVC) return;
-    // 节流：抓包时请求很密，每次 push 都 reload 会卡
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - gLastRefresh < 0.35) return;
-    gLastRefresh = now;
+    // v57：网络回调可能在任意线程，先切主线程再读 UIKit 状态（gNetWin/gNetVC）。
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gNetWin && !gNetWin.hidden && gNetVC) [(FCNetVC *)gNetVC reloadRows];
+        if (!gNetWin || gNetWin.hidden || !gNetVC) return;
+        // 节流：抓包时请求很密，每次 push 都 reload 会卡
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (now - gLastRefresh < 0.35) return;
+        gLastRefresh = now;
+        [(FCNetVC *)gNetVC reloadRows];
     });
 }
