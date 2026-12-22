@@ -1,8 +1,8 @@
 //
-//  FCNetPanel.m —— 网络抓包分析面板（v58）
+//  FCNetPanel.m —— 网络抓包分析面板（v59）
 //
 //  UI 结构（单窗口、两级视图，不引入导航栈，避免和宿主 App 的导航打架）：
-//    ┌ 顶部条：关闭 | 采集开关 | 清空 | 规则 | 复制全部
+//    ┌ 顶部条：关闭 | 清空 | 规则 | 复制 | 模式 | 共享（v59）
 //    ├ 搜索框：按 方法/域名/路径/状态码 过滤
 //    ├ 列表：每条一行（方法 host/path，右侧状态/大小/耗时）
 //    └ 详情：点开覆盖列表，分段显示 请求头/请求体/响应头/响应体
@@ -293,14 +293,14 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
         [b addTarget:self action:act forControlEvents:UIControlEventTouchUpInside];
         return b;
     };
-    NSArray *titles = @[@"关闭", @"清空", @"规则", @"复制", @"模式"];
-    NSArray *sels = @[@"fcClose", @"fcClear", @"fcRules", @"fcCopyAll", @"fcMode"];
-    CGFloat bw = (w - 16 - 4 * 6) / 5.0;
+    NSArray *titles = @[@"关闭", @"清空", @"规则", @"复制", @"模式", @"共享"];
+    NSArray *sels = @[@"fcClose", @"fcClear", @"fcRules", @"fcCopyAll", @"fcMode", @"fcShare"];
+    CGFloat bw = (w - 16 - 5 * 5) / 6.0;
     for (NSUInteger i = 0; i < titles.count; i++) {
         UIButton *b = mk(titles[i], NSSelectorFromString(sels[i]));
         b.frame = CGRectMake(x, 7, bw, 26);
         [bar addSubview:b];
-        x += bw + 6;
+        x += bw + 5;
     }
 
     // 开关按钮单独一行（要显示当前状态，文字会变）
@@ -468,11 +468,13 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
     NSUInteger hot = 0;
     for (FCNetRecord *r in self.rows) if (r.suspectScore >= 3) hot++;
     NSString *tail = hot ? [NSString stringWithFormat:@" · 可疑 %lu", (unsigned long)hot] : @"";
+    NSString *share = FCNetShareEnabled()
+        ? [NSString stringWithFormat:@" · 共享 :%u", (unsigned)FCNetSharePort()] : @"";
     self.statusLabel.text = [NSString stringWithFormat:
-        @"%@ · 接管 %lu · 记录 %lu%@",
+        @"%@ · 接管 %lu · 记录 %lu%@%@",
         mode,
         (unsigned long)FCNetHandledCount(),
-        (unsigned long)FCNetRecordCount(), tail];
+        (unsigned long)FCNetRecordCount(), tail, share];
 }
 
 #pragma mark 动作
@@ -518,6 +520,41 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
         ac.popoverPresentationController.sourceView = self.view;
         ac.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 60, 1, 1);
     }
+    [self fcPresent:ac];
+}
+
+// v59：局域网导出——电脑浏览器直接看/下载抓包，不用电脑做代理
+- (void)fcShare {
+    BOOL on = FCNetShareEnabled();
+    NSString *url = FCNetShareURLString();
+    NSString *msg = on
+        ? [NSString stringWithFormat:@"同一 Wi-Fi / 热点下，电脑浏览器打开：\n%@\n\n/records=JSON，/export=JSONL，/info=状态。\n默认脱敏；末尾加 &raw=1 看原始头/体。", url]
+        : @"开启后在手机局域网监听 18765 端口，电脑浏览器可直接查看和下载抓包记录。\n仅同一局域网可访问，带随机 token，默认脱敏。";
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:(on ? @"📡 局域网导出（已开启）" : @"📡 局域网导出")
+        message:msg preferredStyle:UIAlertControllerStyleAlert];
+    if (on) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"复制地址" style:UIAlertActionStyleDefault
+                     handler:^(UIAlertAction *a){
+                         [UIPasteboard generalPasteboard].string = url;
+                         [self toast:@"已复制导出地址"];
+                     }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"关闭共享" style:UIAlertActionStyleDestructive
+                     handler:^(UIAlertAction *a){
+                         FCNetSetShareEnabled(NO);
+                         [self reloadRows];
+                         [self toast:@"已关闭局域网导出"];
+                     }]];
+    } else {
+        [ac addAction:[UIAlertAction actionWithTitle:@"开启共享" style:UIAlertActionStyleDefault
+                     handler:^(UIAlertAction *a){
+                         FCNetSetShareEnabled(YES);
+                         [self reloadRows];
+                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                                        dispatch_get_main_queue(), ^{ [self fcShare]; });
+                     }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [self fcPresent:ac];
 }
 

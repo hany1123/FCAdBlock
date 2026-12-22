@@ -1,5 +1,5 @@
 //
-//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v58）
+//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v59）
 //  设计说明见 FCNet.h 顶部注释。
 //
 //  几条硬约束（都是真机上踩过的）：
@@ -11,6 +11,13 @@
 //
 #import "FCNet.h"
 #import <objc/runtime.h>
+#import <sys/socket.h>
+#import <sys/time.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <unistd.h>
+#import <ifaddrs.h>
+#import <errno.h>
 
 #pragma mark - 全局状态
 
@@ -1011,6 +1018,321 @@ static void FCNetInstallHooks(void) {
 
 #endif  // FC_DEEP_HOOKS
 
+#pragma mark - v59：局域网抓包导出（只读 HTTP 服务）
+
+static NSString * const kFCNetShareKey      = @"FCNetShare_v1";
+static NSString * const kFCNetShareTokenKey = @"FCNetShareToken_v1";
+static const uint16_t kFCNetSharePort = 18765;
+
+static NSObject *FCShareLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
+static int gShareFD = -1;
+static BOOL gShareRunning = NO;
+
+BOOL FCNetShareEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetShareKey];
+}
+
+NSUInteger FCNetSharePort(void) { return kFCNetSharePort; }
+
+NSString *FCNetShareToken(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *t = [ud stringForKey:kFCNetShareTokenKey];
+    if (t.length < 6) {
+        t = [NSString stringWithFormat:@"%08x", arc4random()];
+        [ud setObject:t forKey:kFCNetShareTokenKey];
+        [ud synchronize];
+    }
+    return t;
+}
+
+static NSString *FCNetLocalIP(void) {
+    struct ifaddrs *addrs = NULL;
+    NSString *ip = nil;
+    if (getifaddrs(&addrs) == 0) {
+        for (struct ifaddrs *a = addrs; a; a = a->ifa_next) {
+            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+            if (!(a->ifa_flags & IFF_UP)) continue;
+            if (strncmp(a->ifa_name, "lo", 2) == 0) continue;
+            char buf[INET_ADDRSTRLEN] = {0};
+            struct sockaddr_in *sin = (struct sockaddr_in *)a->ifa_addr;
+            if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+            NSString *cand = [NSString stringWithUTF8String:buf];
+            if ([cand hasPrefix:@"169.254."]) continue;
+            BOOL en0 = (strcmp(a->ifa_name, "en0") == 0);
+            if (!ip || en0) ip = cand;
+            if (en0) break;
+        }
+        freeifaddrs(addrs);
+    }
+    return ip ?: @"127.0.0.1";
+}
+
+NSString *FCNetShareURLString(void) {
+    return [NSString stringWithFormat:@"http://%@:%u/?token=%@",
+            FCNetLocalIP(), (unsigned)kFCNetSharePort, FCNetShareToken()];
+}
+
+static NSString *FCNetJSONBodyString(NSData *d, BOOL mask) {
+    if (!d.length) return nil;
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!s) return [@"base64:" stringByAppendingString:[d base64EncodedStringWithOptions:0]];
+    return mask ? FCNetMaskSensitiveText(s) : s;
+}
+
+NSData *FCNetRecordsJSONData(BOOL mask) {
+    NSArray<FCNetRecord *> *recs = FCNetRecords();
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:recs.count];
+    NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
+    for (FCNetRecord *r in recs) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        d[@"id"] = @(r.rid);
+        d[@"time"] = r.date ? [fmt stringFromDate:r.date] : @"";
+        d[@"method"] = r.method ?: @"";
+        d[@"url"] = mask ? FCNetMaskSensitiveText(r.url ?: @"") : (r.url ?: @"");
+        d[@"host"] = r.host ?: @"";
+        d[@"path"] = r.path ?: @"";
+        d[@"status"] = @(r.status);
+        d[@"costMs"] = @((long long)(r.cost * 1000.0));
+        d[@"source"] = r.source ?: @"";
+        d[@"note"] = r.note ?: @"";
+        d[@"failed"] = @(r.failed);
+        d[@"suspect"] = @(r.suspectScore);
+        if (r.errText.length) d[@"error"] = mask ? FCNetMaskSensitiveText(r.errText) : r.errText;
+        NSDictionary *rh = r.reqHeaders ?: @{};
+        NSDictionary *sh = r.respHeaders ?: @{};
+        d[@"reqHeaders"] = mask ? FCNetMaskHeaders(rh) : rh;
+        d[@"respHeaders"] = mask ? FCNetMaskHeaders(sh) : sh;
+        NSString *rb = FCNetJSONBodyString(r.reqBody, mask);
+        if (rb) d[@"reqBody"] = rb;
+        NSString *sb = FCNetJSONBodyString(r.respBody, mask);
+        if (sb) d[@"respBody"] = sb;
+        [arr addObject:d];
+    }
+    return [NSJSONSerialization dataWithJSONObject:arr options:0 error:nil] ?: [NSData data];
+}
+
+NSString *FCNetRecordsJSONL(BOOL mask) {
+    NSData *jd = FCNetRecordsJSONData(mask);
+    id arr = jd.length ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+    if (![arr isKindOfClass:[NSArray class]]) return @"";
+    NSMutableString *out = [NSMutableString string];
+    for (id o in (NSArray *)arr) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:o options:0 error:nil];
+        if (!d) continue;
+        NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+        if (s.length) [out appendFormat:@"%@\n", s];
+    }
+    return out;
+}
+
+static NSString *FCNetShareHTML(void) {
+    return @"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
+           "<title>FCAdBlock 抓包</title><style>body{font:13px -apple-system,sans-serif;margin:0;background:#f5f6f8;color:#222}"
+           "header{position:sticky;top:0;background:#111;color:#fff;padding:10px 14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}"
+           "button{background:#2a7;color:#fff;border:0;border-radius:6px;padding:6px 10px;font-size:12px}input{flex:1;min-width:120px;padding:6px 8px;border-radius:6px;border:0;font-size:12px}"
+           "table{width:100%;border-collapse:collapse;background:#fff}td,th{padding:6px 8px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:12px}"
+           "th{background:#fafafa;position:sticky;top:44px}tr.r{cursor:pointer}tr.r:hover{background:#f0f7ff}.hot{color:#c22;font-weight:600}.m{color:#666}"
+           "pre{white-space:pre-wrap;word-break:break-all;margin:0;font:11px/1.5 ui-monospace,monospace;background:#fafafa;padding:8px;border-radius:6px}"
+           "#d{padding:10px 14px}#d pre{margin:6px 0 12px}</style></head><body>"
+           "<header><b>FCAdBlock v59 抓包</b><input id=q placeholder=\"过滤 域名/路径/方法\"><button onclick=\"load()\">刷新</button>"
+           "<button onclick=\"location.href='/export?token='+T\">下载JSONL</button><span id=s></span></header>"
+           "<div id=d></div><table id=t><thead><tr><th>#</th><th>方法</th><th>地址</th><th>状态</th><th>大小</th><th>备注</th></tr></thead><tbody id=b></tbody></table>"
+           "<script>var T=new URLSearchParams(location.search).get('token')||'';var R=[];"
+           "function esc(s){return (s||'').replace(/[&<>]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}"
+           "function size(n){return n>1048576?(n/1048576).toFixed(1)+'M':n>1024?(n/1024).toFixed(0)+'K':n+'B'}"
+           "function load(){fetch('/records?token='+encodeURIComponent(T)).then(r=>r.json()).then(a=>{R=a;render()}).catch(e=>{document.getElementById('s').textContent='加载失败 '+e})}"
+           "function render(){var q=document.getElementById('q').value.toLowerCase();var b=document.getElementById('b');b.innerHTML='';var n=0;"
+           "R.slice().reverse().forEach(function(r){var hay=((r.method||'')+' '+(r.host||'')+' '+(r.path||'')+' '+(r.note||'')).toLowerCase();if(q&&hay.indexOf(q)<0)return;n++;"
+           "var tr=document.createElement('tr');tr.className='r';tr.innerHTML='<td class=m>'+r.id+'</td><td>'+esc(r.method)+'</td><td class=\"'+(r.suspect>=3?'hot':'')+'\">'+esc(r.host+r.path)+'</td><td>'+r.status+'</td><td>'+size((r.respBody||'').length)+'</td><td class=m>'+esc(r.note||'')+'</td>';"
+           "tr.onclick=function(){show(r)};b.appendChild(tr)});document.getElementById('s').textContent=n+'/'+R.length}"
+           "function show(r){var d=document.getElementById('d');d.innerHTML='<b>'+esc(r.method+' '+r.url)+'</b><div class=m>'+esc(r.time)+' · '+r.status+' · '+r.costMs+'ms · '+esc(r.note||'')+'</div>'+sec('请求头',r.reqHeaders)+sec('请求体',r.reqBody)+sec('响应头',r.respHeaders)+sec('响应体',r.respBody);window.scrollTo(0,0)}"
+           "function sec(t,v){if(!v)return '';if(typeof v==='object')v=JSON.stringify(v,null,2);return '<h4>'+t+'</h4><pre>'+esc(v)+'</pre>'}"
+           "document.getElementById('q').oninput=render;load();setInterval(load,3000);</script></body></html>";
+}
+
+static void FCNetShareSend(int fd, int code, const char *status, const char *ctype,
+                           NSData *body, const char *extra) {
+    NSMutableString *h = [NSMutableString stringWithFormat:
+        @"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n"
+         "Cache-Control: no-store\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n",
+        code, status, ctype, (unsigned long)body.length];
+    if (extra) [h appendFormat:@"%s\r\n", extra];
+    [h appendString:@"\r\n"];
+    NSMutableData *buf = [NSMutableData dataWithData:[h dataUsingEncoding:NSUTF8StringEncoding]];
+    if (body.length) [buf appendData:body];
+    const char *p = buf.bytes;
+    size_t left = buf.length;
+    while (left > 0) {
+        ssize_t n = send(fd, p, left, 0);
+        if (n <= 0) break;
+        p += n;
+        left -= (size_t)n;
+    }
+}
+
+static void FCNetShareReplyJSON(int fd, int code, const char *status, NSData *body) {
+    FCNetShareSend(fd, code, status, "application/json; charset=utf-8", body, NULL);
+}
+
+static void FCNetShareHandle(int fd) {
+    struct timeval tv = { 3, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[8192];
+    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    NSString *req = [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+    if (!req.length) return;
+    NSArray<NSString *> *lines = [req componentsSeparatedByString:@"\r\n"];
+    NSArray<NSString *> *parts = [(lines.firstObject ?: @"") componentsSeparatedByString:@" "];
+    if (parts.count < 2) return;
+    if (![parts[0] isEqualToString:@"GET"]) {
+        NSData *b = [@"{\"error\":\"read-only: GET only\"}" dataUsingEncoding:NSUTF8StringEncoding];
+        FCNetShareReplyJSON(fd, 405, "Method Not Allowed", b);
+        return;
+    }
+    NSString *target = parts[1];
+    NSString *path = target, *query = @"";
+    NSRange qr = [target rangeOfString:@"?"];
+    if (qr.location != NSNotFound) {
+        path = [target substringToIndex:qr.location];
+        query = [target substringFromIndex:qr.location + 1];
+    }
+    NSString *token = nil;
+    BOOL raw = NO;
+    for (NSString *kv in [query componentsSeparatedByString:@"&"]) {
+        NSRange eq = [kv rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [kv substringToIndex:eq.location];
+        NSString *v = [kv substringFromIndex:eq.location + 1];
+        if ([k isEqualToString:@"token"]) token = v;
+        if ([k isEqualToString:@"raw"] && [v isEqualToString:@"1"]) raw = YES;
+    }
+    if (!token) {
+        for (NSString *ln in lines) {
+            if ([ln.lowercaseString hasPrefix:@"x-fc-token:"]) {
+                token = [[ln substringFromIndex:11] stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceCharacterSet]];
+                break;
+            }
+        }
+    }
+    if (![token isEqualToString:FCNetShareToken()]) {
+        NSData *b = [@"{\"error\":\"token required\"}" dataUsingEncoding:NSUTF8StringEncoding];
+        FCNetShareReplyJSON(fd, 401, "Unauthorized", b);
+        return;
+    }
+    BOOL mask = !raw;
+    if ([path isEqualToString:@"/"] || [path isEqualToString:@"/index.html"]) {
+        NSData *b = [FCNetShareHTML() dataUsingEncoding:NSUTF8StringEncoding];
+        FCNetShareSend(fd, 200, "OK", "text/html; charset=utf-8", b, NULL);
+    } else if ([path isEqualToString:@"/records"]) {
+        FCNetShareReplyJSON(fd, 200, "OK", FCNetRecordsJSONData(mask));
+    } else if ([path isEqualToString:@"/export"]) {
+        NSData *b = [FCNetRecordsJSONL(mask) dataUsingEncoding:NSUTF8StringEncoding];
+        FCNetShareSend(fd, 200, "OK", "application/x-ndjson; charset=utf-8", b,
+                       "Content-Disposition: attachment; filename=\"fcnet.jsonl\"");
+    } else if ([path isEqualToString:@"/info"]) {
+        NSDictionary *info = @{
+            @"app": @"FCAdBlock", @"version": @"v59",
+            @"bundle": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
+            @"records": @(FCNetRecordCount()),
+            @"port": @(kFCNetSharePort),
+            @"collecting": @(FCNetEnabled()),
+            @"listenOnly": @(FCNetListenOnly()),
+        };
+        NSData *b = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil] ?: [NSData data];
+        FCNetShareReplyJSON(fd, 200, "OK", b);
+    } else {
+        NSData *b = [@"{\"error\":\"not found\"}" dataUsingEncoding:NSUTF8StringEncoding];
+        FCNetShareReplyJSON(fd, 404, "Not Found", b);
+    }
+}
+
+static void FCNetShareLoop(void) {
+    while (YES) {
+        int fd = -1;
+        @synchronized (FCShareLock()) {
+            if (!gShareRunning || gShareFD < 0) break;
+            fd = gShareFD;
+        }
+        struct sockaddr_in cli;
+        socklen_t clen = sizeof(cli);
+        int c = accept(fd, (struct sockaddr *)&cli, &clen);
+        if (c < 0) {
+            if (errno == EINTR) continue;
+            @synchronized (FCShareLock()) { if (!gShareRunning) break; }
+            usleep(100 * 1000);
+            continue;
+        }
+        @autoreleasepool { FCNetShareHandle(c); }
+        close(c);
+    }
+}
+
+static BOOL FCNetShareStart(void) {
+    @synchronized (FCShareLock()) {
+        if (gShareRunning) return YES;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return NO;
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(kFCNetSharePort);
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+            close(fd);
+            return NO;
+        }
+        gShareFD = fd;
+        gShareRunning = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ FCNetShareLoop(); });
+        return YES;
+    }
+}
+
+static void FCNetShareStop(void) {
+    int fd = -1;
+    @synchronized (FCShareLock()) {
+        gShareRunning = NO;
+        fd = gShareFD;
+        gShareFD = -1;
+    }
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
+}
+
+void FCNetShareBootstrap(void) {
+    if (!FCNetShareEnabled()) return;
+    BOOL ok = FCNetShareStart();
+    NSLog(@"[FCAdBlock] 局域网导出：%@ %@", ok ? @"已开启" : @"启动失败(端口占用?)",
+          FCNetShareURLString());
+}
+
+void FCNetSetShareEnabled(BOOL on) {
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:kFCNetShareKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    if (on) {
+        if (FCNetShareStart())
+            NSLog(@"[FCAdBlock] 局域网导出已开启：%@", FCNetShareURLString());
+        else
+            NSLog(@"[FCAdBlock] 局域网导出启动失败（端口 %u 可能被占用）", (unsigned)kFCNetSharePort);
+    } else {
+        FCNetShareStop();
+        NSLog(@"[FCAdBlock] 局域网导出已关闭");
+    }
+}
+
 #pragma mark - 对外：启动
 
 void FCNetRegisterEarly(void) {
@@ -1049,6 +1371,7 @@ void FCNetBootstrap(void) {
 #ifdef FC_DEEP_HOOKS
     FCNetInstallHooks();
 #endif
+    FCNetShareBootstrap();   // v59：恢复局域网导出开关
 }
 
 NSString *FCNetSuggestedRuleForRecord(FCNetRecord *rec) {

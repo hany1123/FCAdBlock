@@ -1,5 +1,5 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v58（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v59（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
 //  v52 相对 v51（老大原话：「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app
 //  的框架写死；另外把通过网络接口抓包的功能进行加强…可以对数据进行重写、请求拦截等各种操作」）
@@ -4541,7 +4541,7 @@ static void FCAppendHeightOwnerDiag(void) {
 
 // 异步收集：原生视图树 + 每个 WKWebView 的 DOM 摘要，全部写进诊断文本框
 static void FCFillDiagnose(void) {
-    FCAppendDiagText(@"===== FC 页面诊断 v58 =====");
+    FCAppendDiagText(@"===== FC 页面诊断 v59 =====");
     FCAppendDiagText([NSString stringWithFormat:@"顶层VC: %@", NSStringFromClass([FCHostTopVC() class]) ?: @"-"]);
     NSArray<NSString *> *diagUserRules = FCUserRules();
     FCAppendDiagText([NSString stringWithFormat:@"用户规则 %lu 条 / 内置命中 %lu / 被挡节点 %lu（累计动作 %lu 轮）%@",
@@ -5038,7 +5038,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv58%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv59%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5050,7 +5050,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv58 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv59 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5061,7 +5061,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v58"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v59"
                               message:@"选择操作" preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5129,6 +5129,34 @@ static void FCShowActionMenu(void) {
     [ac addAction:[UIAlertAction actionWithTitle:@"🌐 网络抓包（分析 / 重写 / 拦截）"
                  style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCNetShowPanel(); }]];
+    // v59：局域网抓包导出——手机进程内起只读 HTTP 服务，电脑浏览器直接看
+    [ac addAction:[UIAlertAction actionWithTitle:@"📡 局域网抓包导出（电脑浏览器看）"
+                 style:UIAlertActionStyleDefault
+                 handler:^(UIAlertAction *a){
+                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                                    dispatch_get_main_queue(), ^{
+                         BOOL on = FCNetShareEnabled();
+                         NSString *url = FCNetShareURLString();
+                         NSString *msg = on
+                             ? [NSString stringWithFormat:@"同一 Wi-Fi / 热点下，电脑浏览器打开：\n%@\n\n默认脱敏；末尾加 &raw=1 看原始头/体。", url]
+                             : @"开启后手机在局域网监听 18765 端口，电脑浏览器可直接查看和下载抓包记录。仅同一局域网可访问，带随机 token。";
+                         UIAlertController *d = [UIAlertController
+                             alertControllerWithTitle:(on ? @"📡 局域网导出（已开启）" : @"📡 局域网导出")
+                             message:msg preferredStyle:UIAlertControllerStyleAlert];
+                         if (on) {
+                             [d addAction:[UIAlertAction actionWithTitle:@"复制地址" style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *b){ [UIPasteboard generalPasteboard].string = url; }]];
+                             [d addAction:[UIAlertAction actionWithTitle:@"关闭共享" style:UIAlertActionStyleDestructive
+                                          handler:^(UIAlertAction *b){ FCNetSetShareEnabled(NO); }]];
+                         } else {
+                             [d addAction:[UIAlertAction actionWithTitle:@"开启共享" style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *b){ FCNetSetShareEnabled(YES); }]];
+                         }
+                         [d addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+                         UIViewController *vc = FCTopViewController(); if (!vc) vc = FCHostTopVC();
+                         [vc presentViewController:d animated:YES completion:nil];
+                     });
+                 }]];
     // v23：轻量取证——只记 URL 进诊断文本，不接管请求（排查「这页到底请求了什么」最快）
     [ac addAction:[UIAlertAction actionWithTitle:gFCNetLogOn ? @"关闭轻量取证(仅记URL)" : @"开启轻量取证(仅记URL)"
                  style:UIAlertActionStyleDefault
@@ -5638,7 +5666,7 @@ static void FCInstallDeepHooks(void) {
 __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
-        FCLog(@"v58 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v59 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面
