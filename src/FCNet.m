@@ -1013,6 +1013,20 @@ static void FCNetInstallHooks(void) {
 
 #pragma mark - 对外：启动
 
+void FCNetRegisterEarly(void) {
+    BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetEnabledKey];
+    BOOL listen = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetListenKey];
+    @synchronized (FCNetLock()) {
+        gNetOn = on;
+        gNetListenOnly = listen;
+    }
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class proto = NSClassFromString(@"FCNetProtocol");
+        if (proto) [NSURLProtocol registerClass:proto];
+    });
+}
+
 void FCNetBootstrap(void) {
     BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetEnabledKey];
     BOOL listen = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetListenKey];

@@ -144,6 +144,10 @@ NSInteger FCNetUrlSuspectScore(NSString * _Nullable url);
 // 启动时调一次：恢复开关状态、装好 NSURLProtocol
 void FCNetBootstrap(void);
 
+// v58：构造函数期同步注册 NSURLProtocol（赶在 App 首屏/开屏请求之前）。
+// 必须在 main queue 之前调用；不碰 UIKit，只读开关并注册协议。
+void FCNetRegisterEarly(void);
+
 // v57：敏感信息脱敏（UI / 剪贴板用；规则匹配仍使用原始记录）。
 // 覆盖 Authorization / Cookie / Set-Cookie / Proxy-Authorization 等头，
 // 以及 URL query / JSON / 表单里的 token、session、password 等字段。

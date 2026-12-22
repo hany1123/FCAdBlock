@@ -5642,6 +5642,7 @@ static void FCAdBlockInit(void) {
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面
+        FCNetRegisterEarly();    // v58：构造函数期同步注册协议，抢在开屏请求之前
         dispatch_async(dispatch_get_main_queue(), ^{
             FCNetBootstrap();        // v52：恢复网络采集开关 + 注册 NSURLProtocol（命中规则才接管）
             FCEnsureBadgeWindow();
