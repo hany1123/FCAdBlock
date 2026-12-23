@@ -1,5 +1,5 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v61（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v62（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
 //  v52 相对 v51（老大原话：「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app
 //  的框架写死；另外把通过网络接口抓包的功能进行加强…可以对数据进行重写、请求拦截等各种操作」）
@@ -558,6 +558,9 @@ static void FCApplyNativeRules(void);
 static void FCInjectWebViews(BOOL force);
 static void FCPickAtPoint(CGPoint p);
 static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint);  // v18：网页失败降级原生
+static void FCPickNativeApply(UIView *hit, CGPoint screenP, NSString *fallbackHint);
+static void FCPickConfirmShow(NSString *title, NSString *detail, void (^onConfirm)(void));
+static void FCPickConfirmDismiss(void);
 static void FCShowActionMenu(void);
 static void FCShowRulePanel(void);
 static void FCHidePanel(void);
@@ -690,6 +693,67 @@ static NSString * const FCPickJSFmt =
 #pragma mark - 用户规则持久化
 
 static NSString * const FCUserRulesKey = @"FCAdBlockUserRules_v3";  // 保留 key，延续已存规则
+static NSString * const FCRuleMetaKey  = @"FCAdBlockRuleMeta_v1";
+
+// v62：规则添加时间元数据（规则串 → 时间戳）。规则数组本身仍按添加顺序追加，
+// 元数据只负责显示与排序；旧版本规则没有时间时显示「历史规则」，不伪造时间。
+static NSString *FCRuleMetaFilePath(void) {
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
+    return [dir stringByAppendingPathComponent:@"fcadblock_rule_meta.plist"];
+}
+
+static NSMutableDictionary<NSString *, NSNumber *> *FCRuleMeta(void) {
+    NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryForKey:FCRuleMetaKey];
+    if (![d isKindOfClass:[NSDictionary class]] || !d.count) {
+        d = [NSDictionary dictionaryWithContentsOfFile:FCRuleMetaFilePath()];
+    }
+    return [NSMutableDictionary dictionaryWithDictionary:
+            ([d isKindOfClass:[NSDictionary class]] ? d : @{})];
+}
+
+static void FCSetRuleMeta(NSDictionary<NSString *, NSNumber *> *meta) {
+    NSMutableDictionary *clean = [NSMutableDictionary dictionary];
+    for (id k in meta) {
+        if (![k isKindOfClass:[NSString class]]) continue;
+        id v = meta[k];
+        if (![v isKindOfClass:[NSNumber class]]) continue;
+        if ([v doubleValue] <= 0) continue;
+        clean[k] = v;
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:clean forKey:FCRuleMetaKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [clean writeToFile:FCRuleMetaFilePath() atomically:YES];
+}
+
+static void FCPruneRuleMeta(NSArray<NSString *> *rules) {
+    NSMutableDictionary *meta = FCRuleMeta();
+    if (!meta.count) return;
+    NSSet *set = [NSSet setWithArray:rules ?: @[]];
+    BOOL changed = NO;
+    for (NSString *k in [meta.allKeys copy]) {
+        if (![set containsObject:k]) {
+            [meta removeObjectForKey:k];
+            changed = YES;
+        }
+    }
+    if (changed) FCSetRuleMeta(meta);
+}
+
+static NSDate *FCRuleAddedDate(NSString *rule) {
+    if (!rule.length) return nil;
+    NSNumber *n = FCRuleMeta()[rule];
+    double ts = [n isKindOfClass:[NSNumber class]] ? n.doubleValue : 0;
+    return ts > 0 ? [NSDate dateWithTimeIntervalSince1970:ts] : nil;
+}
+
+static void FCRecordRuleAddedDate(NSString *rule, NSDate *date) {
+    if (!rule.length || !date) return;
+    NSMutableDictionary *meta = FCRuleMeta();
+    if (!meta[rule]) {
+        meta[rule] = @(date.timeIntervalSince1970);
+        FCSetRuleMeta(meta);
+    }
+}
 
 // v10：规则双保险文件——注入环境下 NSUserDefaults 可能被宿主清理/迁移，额外落盘一份
 static NSString *FCRulesFilePath(void) {
@@ -797,6 +861,30 @@ static NSArray<NSString *> *FCUserRules(void) {
     return @[];
 }
 
+// v62：按添加时间升序（旧规则在前，同时间按原数组顺序）。规则面板按此顺序展示。
+static NSArray<NSString *> *FCUserRulesSorted(void) {
+    NSArray<NSString *> *rules = FCUserRules();
+    if (rules.count < 2) return rules;
+    NSDictionary<NSString *, NSNumber *> *meta = FCRuleMeta();
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray arrayWithCapacity:rules.count];
+    [rules enumerateObjectsUsingBlock:^(NSString *r, NSUInteger idx, BOOL *stop) {
+        double ts = [meta[r] doubleValue];
+        [items addObject:@{ @"rule": r, @"ts": @(ts), @"idx": @(idx) }];
+    }];
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        double ta = [a[@"ts"] doubleValue], tb = [b[@"ts"] doubleValue];
+        if (ta < tb) return NSOrderedAscending;
+        if (ta > tb) return NSOrderedDescending;
+        NSUInteger ia = [a[@"idx"] unsignedIntegerValue], ib = [b[@"idx"] unsignedIntegerValue];
+        if (ia < ib) return NSOrderedAscending;
+        if (ia > ib) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSDictionary *d in items) [out addObject:d[@"rule"]];
+    return out;
+}
+
 // v7：启动自愈——把历史存下来的危险 class 规则剔除，避免老规则继续误伤
 static void FCSanitizeRulesOnce(void) {
     NSArray *a = FCUserRules();
@@ -826,6 +914,7 @@ static void FCSetUserRules(NSArray *rules) {
     [[NSUserDefaults standardUserDefaults] synchronize];
     // v10：双保险写文件（原子写），NSUserDefaults 被清时仍能恢复
     [clean writeToFile:FCRulesFilePath() atomically:YES];
+    FCPruneRuleMeta(clean);   // v62：删规则时同步清理时间元数据
 }
 
 static NSString *FCJSSafe(NSString *s) {
@@ -887,6 +976,7 @@ static void FCAddUserRule(NSString *raw) {
     [a addObject:rule];
     if (a.count > 40) [a removeObjectsInRange:NSMakeRange(0, a.count - 40)];
     FCSetUserRules(a);
+    FCRecordRuleAddedDate(rule, [NSDate date]);   // v62：记录添加时间
     FCLog(@"记录规则：%@", rule);
 }
 
@@ -1577,16 +1667,38 @@ static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash, BOOL all
 }
 
 static NSArray<UIWindow *> *FCAllWindows(void) {
-    NSMutableArray *a = [NSMutableArray array];
+    NSMutableArray<UIWindow *> *a = [NSMutableArray array];
+    NSMutableDictionary<NSValue *, NSNumber *> *order = [NSMutableDictionary dictionary];
+    NSUInteger idx = 0;
+    void (^add)(UIWindow *) = ^(UIWindow *w) {
+        if (!w) return;
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *ws = w.windowScene;
+            if (ws && (ws.activationState == UISceneActivationStateBackground ||
+                       ws.activationState == UISceneActivationStateUnattached)) return;
+        }
+        NSValue *k = [NSValue valueWithNonretainedObject:w];
+        if (order[k]) return;
+        order[k] = @(idx++);
+        [a addObject:w];
+    };
     UIApplication *app = [UIApplication sharedApplication];
     if ([app respondsToSelector:@selector(windows)])
-        for (UIWindow *w in app.windows) if (![a containsObject:w]) [a addObject:w];
+        for (UIWindow *w in app.windows) add(w);
     if (@available(iOS 13.0, *))
         for (UIScene *sc in app.connectedScenes) {
             if (![sc isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)sc).windows)
-                if (![a containsObject:w]) [a addObject:w];
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) add(w);
         }
+    // v62：windowLevel 高的在前；同层级后加入的窗口在前（UIKit 的 windows 数组通常后 = 上）。
+    [a sortUsingComparator:^NSComparisonResult(UIWindow *x, UIWindow *y) {
+        if (x.windowLevel != y.windowLevel)
+            return x.windowLevel > y.windowLevel ? NSOrderedAscending : NSOrderedDescending;
+        NSNumber *ox = order[[NSValue valueWithNonretainedObject:x]];
+        NSNumber *oy = order[[NSValue valueWithNonretainedObject:y]];
+        if (!ox || !oy || [ox isEqualToNumber:oy]) return NSOrderedSame;
+        return [oy compare:ox];
+    }];
     return a;
 }
 
@@ -2784,7 +2896,8 @@ static void FCApplyNativeRules(void) {
         if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] || [wc isEqualToString:@"FCDiagWindow"]) continue;
         if (w.hidden || w.alpha < 0.01) continue;
         // v7：绝不扫描系统弹窗/键盘/文字特效 window，否则把 UIAlertController 内容也隐藏
-        if ([wc hasPrefix:@"UITextEffects"] || [wc hasPrefix:@"UIRemoteKeyboard"] ||
+        if ([wc hasPrefix:@"UIStatusBar"] || [wc hasPrefix:@"UITextEffects"] ||
+            [wc hasPrefix:@"UIRemoteKeyboard"] ||
             [wc hasPrefix:@"UIAlert"] || [wc hasPrefix:@"_UI"]) continue;
         UIViewController *wr = w.rootViewController;
         if ([wr isKindOfClass:[UIAlertController class]]) continue;
@@ -2792,7 +2905,7 @@ static void FCApplyNativeRules(void) {
         NSUInteger idx = 0;
         while (idx < q.count && idx < 1400) {
             UIView *v = q[idx++];
-            if (v.tag == 9527 || v.tag == 9528) continue;
+            if (v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) continue;
             NSString *vcls = NSStringFromClass([v class]);
             // v34：源头模板压0——hook 触发时容器可能还没布局，故在扫描阶段「有尺寸、在树里」时补压。
             // 判定逻辑封装在 FCZeroSourceRootIfBlocked（定义在 bridge/tpl 判定之后），内部幂等。
@@ -3079,7 +3192,8 @@ static void FCScanOnce(void) {
         if (!w || w.hidden || w.alpha < 0.01) continue;
         NSString *wc = NSStringFromClass([w class]);
         if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] || [wc isEqualToString:@"FCDiagWindow"]) continue;
-        if ([wc hasPrefix:@"UITextEffects"] || [wc hasPrefix:@"UIRemoteKeyboard"] ||
+        if ([wc hasPrefix:@"UIStatusBar"] || [wc hasPrefix:@"UITextEffects"] ||
+            [wc hasPrefix:@"UIRemoteKeyboard"] ||
             [wc hasPrefix:@"_UI"] || [wc isEqualToString:@"_UITouchEffectWindow"]) continue;
         // v57：窗口级文本只在没有根 VC 或丰巢（内置词表诊断）时才递归收集，
         // 避免每个窗口/每个 tick 对整棵视图树重复 FCTextsOf（复杂页面接近 O(N²)）。
@@ -3135,29 +3249,45 @@ static void FCScanOnce(void) {
 
 #pragma mark - 找触点下最底层 view / 原生容器
 
+// v62：返回该点最上层、最深的一个可见 view。必须按 subviews 逆序（前 → 后）递归并立即返回，
+// 旧实现用栈遍历后 found 会被后面的下层兄弟覆盖，重叠卡片容易点错。
+static UIView *FCDeepestVisibleViewAtPoint(UIView *root, UIWindow *window,
+                                           CGPoint windowPoint, NSUInteger depth) {
+    if (!root || depth > 80) return nil;
+    if (root.hidden || root.alpha < 0.05) return nil;
+    if (root.tag == 9527 || root.tag == 9528 || root.tag == 9529 || root.tag == 9530) return nil;
+    CGPoint lp = [root convertPoint:windowPoint fromView:window];
+    if (!CGRectContainsPoint(root.bounds, lp)) return nil;
+    for (UIView *sub in [root.subviews reverseObjectEnumerator]) {
+        UIView *hit = FCDeepestVisibleViewAtPoint(sub, window, windowPoint, depth + 1);
+        if (hit) return hit;
+    }
+    return root;
+}
+
 static UIView *FCHitViewAtPoint(CGPoint p) {
     UIView *found = nil;
     for (UIWindow *w in FCAllWindows()) {
         NSString *wc = NSStringFromClass([w class]);
-        if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] || [wc isEqualToString:@"FCDiagWindow"]) continue;
-        // v45：键盘/输入窗口整窗跳过——真机证据：我的淘宝点「超级88领券中心」被某个
-        // 键盘类窗口里看不见的 UIInputSetContainerView 抢走命中，直接报「是键盘容器」，
-        // 一次规则都没存，表现为「怎么点都去不掉」。扫描侧早就跳过这些窗口，点选侧漏了。
-        if ([wc hasPrefix:@"UITextEffects"] || [wc hasPrefix:@"UIRemoteKeyboard"] ||
-            [wc hasPrefix:@"_UI"] || [wc rangeOfString:@"Input"].location != NSNotFound ||
+        if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] ||
+            [wc isEqualToString:@"FCDiagWindow"]) continue;
+        // 键盘 / 输入 / 状态栏等系统窗不参与广告点选。
+        if ([wc hasPrefix:@"UIStatusBar"] || [wc hasPrefix:@"UITextEffects"] ||
+            [wc hasPrefix:@"UIRemoteKeyboard"] || [wc hasPrefix:@"_UI"] ||
+            [wc rangeOfString:@"Input"].location != NSNotFound ||
             [wc rangeOfString:@"Keyboard"].location != NSNotFound) continue;
-        if (w.hidden || w.alpha < 0.01) continue;
-        if (!CGRectContainsPoint(w.bounds, p)) continue;
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
-        while (stack.count) {
-            UIView *v = stack.lastObject; [stack removeLastObject];
-            if (v.hidden || v.alpha < 0.05 || v.tag == 9527 || v.tag == 9528) continue;
-            CGRect r = [v convertRect:v.bounds toView:nil];
-            if (!CGRectContainsPoint(r, p)) continue;
-            found = v;
-            for (UIView *s in v.subviews) [stack addObject:s];
+        if (w.hidden || w.alpha < 0.01 || !w.isUserInteractionEnabled) continue;
+        if (@available(iOS 13.0, *)) {
+            if (w.windowScene && w.windowScene.screen != [UIScreen mainScreen]) continue;
+        } else if (w.screen && w.screen != [UIScreen mainScreen]) {
+            continue;
         }
+        CGPoint wp = [w convertPoint:p fromWindow:nil];
+        if (!CGRectContainsPoint(w.bounds, wp)) continue;
+        UIView *hit = FCDeepestVisibleViewAtPoint(w, w, wp, 0);
+        if (hit && hit != w) { found = hit; break; }
     }
+    if (!found) return nil;
     // v24：穿透空壳 WKWebView——真机淘宝满屏 WKWebView(frame 0,0 430x932, DOM空)的内部
     // WKScrollView 会盖住真正的 DX 运营位，导致点选判成 H5、JS 拾取失败、降级又被 webInternal
     // 拦死。若 hit 在 WK 内部，收集同坐标下所有深层 view，优先取引擎为 DX/RN/Flutter 的宿主
@@ -3180,18 +3310,25 @@ static UIView *FCHitViewAtPoint(CGPoint p) {
             if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] ||
                 [wc isEqualToString:@"FCDiagWindow"]) continue;
             // v45：与主命中循环同口径，键盘/输入窗口整窗跳过
-            if ([wc hasPrefix:@"UITextEffects"] || [wc hasPrefix:@"UIRemoteKeyboard"] ||
-                [wc hasPrefix:@"_UI"] || [wc rangeOfString:@"Input"].location != NSNotFound ||
+            if ([wc hasPrefix:@"UIStatusBar"] || [wc hasPrefix:@"UITextEffects"] ||
+                [wc hasPrefix:@"UIRemoteKeyboard"] || [wc hasPrefix:@"_UI"] ||
+                [wc rangeOfString:@"Input"].location != NSNotFound ||
                 [wc rangeOfString:@"Keyboard"].location != NSNotFound) continue;
             if (w.hidden || w.alpha < 0.01) continue;
+            if (@available(iOS 13.0, *)) {
+                if (w.windowScene && w.windowScene.screen != [UIScreen mainScreen]) continue;
+            }
+            CGPoint wp = [w convertPoint:p fromWindow:nil];
             NSMutableArray<UIView *> *st = [NSMutableArray arrayWithObject:w];
             NSMutableArray<NSNumber *> *dps = [NSMutableArray arrayWithObject:@0];
             while (st.count) {
                 UIView *v = st.lastObject; [st removeLastObject];
                 NSUInteger d = dps.lastObject.unsignedIntegerValue; [dps removeLastObject];
-                if (v.hidden || v.alpha < 0.05 || v.tag == 9527 || v.tag == 9528) continue;
+                if (v.hidden || v.alpha < 0.05 ||
+                    v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) continue;
                 CGRect vr = [v convertRect:v.bounds toView:nil];
-                if (!CGRectContainsPoint(vr, p)) continue;
+                CGPoint vlp = [v convertPoint:wp fromView:w];
+                if (!CGRectContainsPoint(v.bounds, vlp)) continue;
                 NSString *vc = NSStringFromClass([v class]);
                 BOOL vIsWK = [vc hasPrefix:@"WK"] || [vc rangeOfString:@"WebView"].location != NSNotFound;
                 BOOL priv = [vc hasPrefix:@"_UI"] || [vc hasPrefix:@"UIInput"] || [vc hasPrefix:@"UIKeyboard"];
@@ -3686,7 +3823,7 @@ static void FCPruneRotorCells(void) {
     [gFRotorZeroed removeObjectsInArray:gone];
 }
 
-static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
+static void FCPickNativeApply(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
     if (!hit) { FCShowBadgeMsg(@"未命中元素"); return; }
     // v21：跳过系统输入控件——真机点搜索框会命中 UIInputSetContainerView 等键盘私有类，
     // 隐藏/记规则都无意义（老大截图「已选中:UIInputSetContainerView / 原生·已记0类」）。
@@ -3853,6 +3990,49 @@ static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
     FCShowBadgeMsg(msg);
 }
 
+// v62：点选先确认，避免误触直接隐藏/写规则。确认层挂在最高层浮标窗口内，
+// 不受宿主 VC 或高层广告窗口影响。
+static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
+    if (!hit) { FCShowBadgeMsg(@"未命中元素"); return; }
+    NSString *hitCls = NSStringFromClass([hit class]);
+    BOOL keyboardChrome = [hitCls hasPrefix:@"UIInputSet"] || [hitCls hasPrefix:@"_UIInputSet"] ||
+                          [hitCls hasPrefix:@"UIKeyboard"] || [hitCls hasPrefix:@"_UIKeyboard"] ||
+                          [hitCls rangeOfString:@"Keyboard"].location != NSNotFound;
+    if (keyboardChrome) {
+        FCShowBadgeMsg([NSString stringWithFormat:@"是键盘容器(%@),请点广告内容区", hitCls]);
+        return;
+    }
+    UIView *previewCard = FCCardContainerFrom(hit);
+    if (!previewCard) previewCard = hit;
+    CGRect pr = [previewCard convertRect:previewCard.bounds toView:nil];
+    // 顶部搜索/导航保护区沿用原有直接提示，不进入确认流程。
+    if (FCIsTopProtectedRect(pr)) {
+        FCPickNativeApply(hit, screenP, fallbackHint);
+        return;
+    }
+    NSString *previewText = FCPickRuleText(previewCard);
+    if (previewText.length > 36)
+        previewText = [[previewText substringToIndex:36] stringByAppendingString:@"…"];
+    NSString *eng = FCEngineName(FCEngineOfView(hit));
+    NSString *tpl = FCTemplateNameOfView(hit);
+    NSString *detail = [NSString stringWithFormat:
+        @"类型：%@%@\n元素：%@\n文字：%@\n区域：%.0f×%.0f @ (%.0f, %.0f)\n\n确认后将隐藏并写入规则；取消不改动。",
+        eng, tpl.length ? [@" · 模板:" stringByAppendingString:tpl] : @"",
+        hitCls, previewText.length ? previewText : @"(无文字)",
+        pr.size.width, pr.size.height, pr.origin.x, pr.origin.y];
+    NSString *mark = tpl.length
+        ? [NSString stringWithFormat:@"%@·模板:%@", eng, tpl]
+        : [NSString stringWithFormat:@"%@·%@", eng, previewText.length ? previewText : hitCls];
+    FCShowPickMark(pr, mark);
+    FCPickConfirmShow(@"确认选中这个广告元素？", detail, ^{
+        if (!hit.window) {
+            FCShowBadgeMsg(@"元素已消失，请重新选择");
+            return;
+        }
+        FCPickNativeApply(hit, screenP, fallbackHint);
+    });
+}
+
 static void FCPickAtPoint(CGPoint screenP) {
     Class wk = NSClassFromString(@"WKWebView");
     UIView *hit = FCHitViewAtPoint(screenP);
@@ -3897,20 +4077,17 @@ static void FCPickAtPoint(CGPoint screenP) {
                         NSArray *parts = [txt componentsSeparatedByString:@"|"];
                         NSString *rectStr = parts.firstObject;
                         NSArray *xywh = [rectStr componentsSeparatedByString:@","];
+                        CGRect finalRect = CGRectZero;
+                        NSString *finalName = parts.count > 1 ? parts[1] : @"网页元素";
                         if (xywh.count == 4) {
                             CGRect wr = CGRectMake([xywh[0] doubleValue], [xywh[1] doubleValue],
                                                    [xywh[2] doubleValue], [xywh[3] doubleValue]);
                             CGRect wf = [web convertRect:web.bounds toView:nil];
-                            CGRect sr = CGRectMake(wf.origin.x + wr.origin.x, wf.origin.y + wr.origin.y,
+                            finalRect = CGRectMake(wf.origin.x + wr.origin.x, wf.origin.y + wr.origin.y,
                                                    wr.size.width, wr.size.height);
-                            NSString *nm = parts.count > 1 ? parts[1] : @"网页元素";
-                            CGRect finalRect = sr; NSString *finalName = nm;
-                            dispatch_async(dispatch_get_main_queue(), ^{
-                                FCShowPickMark(finalRect, finalName);
-                            });
                         }
-                        // v6：其余段为多个特征（文案/alt/id/class/图片名），全部记为规则
-                        NSUInteger added = 0;
+                        // v6：其余段为多个特征（文案/alt/id/class/图片名）。
+                        NSMutableArray<NSString *> *validRules = [NSMutableArray array];
                         for (NSUInteger i = 1; i < parts.count; i++) {
                             NSString *rule = [parts[i] stringByTrimmingCharactersInSet:
                                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -3918,12 +4095,27 @@ static void FCPickAtPoint(CGPoint screenP) {
                             unichar h = [rule characterAtIndex:0];
                             if ((h == '#' || h == '.') && rule.length < 5) continue;
                             if ([rule hasPrefix:@"img:"] && rule.length < 8) continue;
-                            FCAddUserRule(rule); added++;
+                            if (![validRules containsObject:rule]) [validRules addObject:rule];
                         }
-                        if (added) {
+                        if (validRules.count) {
+                            NSArray<NSString *> *rulesCopy = [validRules copy];
+                            CGRect rectCopy = finalRect;
+                            NSString *nameCopy = finalName ?: @"网页元素";
                             dispatch_async(dispatch_get_main_queue(), ^{
-                                FCInjectWebViews(NO);
-                                FCShowBadgeMsg(added ? @"网页·已隐藏并记住" : @"网页·已隐藏");
+                                FCShowPickMark(rectCopy, nameCopy);
+                                NSString *detail = [NSString stringWithFormat:
+                                    @"网页元素：%@\n将写入 %lu 条特征规则：\n%@\n\n确认后将隐藏并记住；取消不改动。",
+                                    nameCopy, (unsigned long)rulesCopy.count,
+                                    [rulesCopy componentsJoinedByString:@"\n"]];
+                                FCPickConfirmShow(@"确认选中这个网页广告元素？", detail, ^{
+                                    NSUInteger added = 0;
+                                    for (NSString *rule in rulesCopy) {
+                                        FCAddUserRule(rule);
+                                        added++;
+                                    }
+                                    FCInjectWebViews(NO);
+                                    FCShowBadgeMsg(added ? @"网页·已隐藏并记住" : @"网页·未写入规则");
+                                });
                             });
                             return;
                         }
@@ -4040,14 +4232,32 @@ static NSString *FCPosRuleReadable(NSString *rule) {
 @interface FCRuleRow : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UITextField *field;
 @property (nonatomic, strong) UILabel *typeTag;
+@property (nonatomic, strong) UILabel *timeLabel;
 @property (nonatomic, strong) UIView *front;
-- (instancetype)initWithRule:(NSString *)rule placeholder:(BOOL)ph frame:(CGRect)frame;
+@property (nonatomic, strong) NSDate *addedAt;
+@property (nonatomic, assign) BOOL isPlaceholder;
+- (instancetype)initWithRule:(NSString *)rule addedAt:(NSDate *)addedAt
+                 placeholder:(BOOL)ph frame:(CGRect)frame;
 @end
 
+static NSString *FCRuleTimeText(NSDate *date) {
+    if (!date) return @"历史规则";
+    static NSDateFormatter *fmt = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"yyyy-MM-dd HH:mm";
+    });
+    return [NSString stringWithFormat:@"添加于 %@", [fmt stringFromDate:date]];
+}
+
 @implementation FCRuleRow
-- (instancetype)initWithRule:(NSString *)rule placeholder:(BOOL)ph frame:(CGRect)frame {
+- (instancetype)initWithRule:(NSString *)rule addedAt:(NSDate *)addedAt
+                 placeholder:(BOOL)ph frame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (!self) return nil;
+    self.addedAt = addedAt;
+    self.isPlaceholder = ph;
     CGFloat w = frame.size.width, h = frame.size.height;
     self.clipsToBounds = YES;
     self.backgroundColor = [UIColor clearColor];
@@ -4086,7 +4296,7 @@ static NSString *FCPosRuleReadable(NSString *rule) {
     [front addSubview:tag];
     self.typeTag = tag;
 
-    UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(40, 3, w - 46, h - 6)];
+    UITextField *f = [[UITextField alloc] initWithFrame:CGRectMake(40, 2, w - 46, 22)];
     // v49：pos 规则显示可读位置；原文登记进字典，保存时换回来
     NSString *shown = ph ? nil : FCPosRuleReadable(rule);
     f.text = shown;
@@ -4100,6 +4310,13 @@ static NSString *FCPosRuleReadable(NSString *rule) {
     [f addTarget:self action:@selector(fcTextChanged) forControlEvents:UIControlEventEditingChanged];
     [front addSubview:f];
     self.field = f;
+
+    UILabel *timeLabel = [[UILabel alloc] initWithFrame:CGRectMake(40, 24, w - 46, 14)];
+    timeLabel.font = [UIFont systemFontOfSize:9];
+    timeLabel.textColor = [UIColor colorWithRed:0.55 green:0.57 blue:0.62 alpha:1];
+    timeLabel.text = ph ? @"" : FCRuleTimeText(addedAt);
+    [front addSubview:timeLabel];
+    self.timeLabel = timeLabel;
 
     UISwipeGestureRecognizer *sl = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(fcSwipe:)];
     sl.direction = UISwipeGestureRecognizerDirectionLeft; sl.delegate = self;
@@ -4130,6 +4347,10 @@ static NSString *FCPosRuleReadable(NSString *rule) {
 - (void)fcTextChanged {
     self.typeTag.text = FCRuleTypeText(self.field.text);
     self.typeTag.backgroundColor = FCRuleTypeColor(self.field.text);
+    if (self.isPlaceholder && self.field.text.length && !self.addedAt) {
+        self.addedAt = [NSDate date];
+        self.timeLabel.text = FCRuleTimeText(self.addedAt);
+    }
 }
 @end
 
@@ -4162,27 +4383,38 @@ static UIView *gFCRuleCard = nil;      // v5.1：卡片容器，供空白点击�
 static void FCCloseRulePanelAndCommit(BOOL commit) {
     if (commit && gFCRulePanel) {
         NSMutableArray *rules = [NSMutableArray array];
-        // v5.1 修复：UITextField 挂在 card 上、card 挂在 mask(gFCRulePanel) 上，
-        // 只遍历直接子视图收集不到任何输入框 → 保存即清空规则。改为整棵子树 BFS。
+        NSMutableDictionary<NSString *, NSNumber *> *meta = [NSMutableDictionary dictionary];
+        NSDate *now = [NSDate date];
+        // v62：按行顺序收集（而不是遍历所有 UITextField），这样保存后仍是面板显示的添加顺序，
+        // 同时把每行的添加时间写回元数据。
+        NSMutableArray<FCRuleRow *> *rows = [NSMutableArray array];
         NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:gFCRulePanel];
         NSUInteger idx = 0;
         while (idx < q.count) {
             UIView *v = q[idx++];
-            if ([v isKindOfClass:[UITextField class]]) {
-                NSString *t = ((UITextField *)v).text;
-                // v49：pos 规则显示的是「位·顶部 …」，保存要写回原始 pos: 串
-                if (t.length && gFCPosRuleRaw) {
-                    NSString *raw = [gFCPosRuleRaw objectForKey:t];
-                    if (raw.length) t = raw;
-                }
-                if (t.length) [rules addObject:t];
-            }
+            if ([v isKindOfClass:[FCRuleRow class]]) [rows addObject:(FCRuleRow *)v];
             for (UIView *sub in v.subviews) [q addObject:sub];
         }
+        for (FCRuleRow *row in rows) {
+            NSString *t = row.field.text;
+            // v49：pos 规则显示的是「位·顶部 …」，保存要写回原始 pos: 串
+            if (t.length && gFCPosRuleRaw) {
+                NSString *raw = [gFCPosRuleRaw objectForKey:t];
+                if (raw.length) t = raw;
+            }
+            t = FCJSSafe(t ?: @"");
+            if (t.length < 2) continue;
+            if (FCIsUnsafeClassRule(t) || FCRuleIsJunk(t)) continue;
+            if ([rules containsObject:t]) continue;
+            [rules addObject:t];
+            NSDate *d = row.addedAt ?: (row.isPlaceholder ? now : nil);
+            if (d) meta[t] = @(d.timeIntervalSince1970);
+        }
         FCSetUserRules(rules);
+        FCSetRuleMeta(meta);
         FCInjectWebViews(YES);
         FCUpdateBadge();
-        FCLog(@"规则面板保存 %lu 条", (unsigned long)rules.count);
+        FCLog(@"规则面板保存 %lu 条（按添加时间）", (unsigned long)rules.count);
     }
     [gFCRulePanel removeFromSuperview];
     gFCRulePanel = nil;
@@ -4232,29 +4464,37 @@ static void FCShowRulePanel(void) {
     [mask addSubview:card];
     gFCRuleCard = card;
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, w - 32, 30)];
-    title.text = @"已生效规则（左滑编辑/删除 · 点空白保存）";
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, w - 80, 30)];
+    title.text = @"规则管理（按添加时间排序）";
     title.font = [UIFont boldSystemFontOfSize:14];
     title.textColor = [UIColor colorWithRed:0.1 green:0.1 blue:0.12 alpha:1];
     [card addSubview:title];
 
-    CGFloat rowY = 50;
-    NSArray *rules = FCUserRules();
-    for (NSUInteger i = 0; i < rules.count && rowY < cardH - 110; i++) {
-        FCRuleRow *row = [[FCRuleRow alloc] initWithRule:rules[i] placeholder:NO
-                                        frame:CGRectMake(12, rowY, w - 24, 36)];
+    // v62：规则多了以后需要能滚动；每行增加添加时间，按添加时间从早到晚排列。
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 46, w, cardH - 46)];
+    scroll.backgroundColor = [UIColor clearColor];
+    scroll.showsVerticalScrollIndicator = YES;
+    [card addSubview:scroll];
+    CGFloat rowY = 4;
+    CGFloat rowW = w - 24;
+    NSArray<NSString *> *rules = FCUserRulesSorted();
+    for (NSUInteger i = 0; i < rules.count; i++) {
+        FCRuleRow *row = [[FCRuleRow alloc] initWithRule:rules[i]
+                                                addedAt:FCRuleAddedDate(rules[i])
+                                            placeholder:NO
+                                                  frame:CGRectMake(12, rowY, rowW, 48)];
         row.tag = 9528;   // 扫描排除
-        [card addSubview:row];
-        rowY += 42;
+        [scroll addSubview:row];
+        rowY += 52;
     }
     // 至少留一个空行方便新增
-    if (rowY < cardH - 110) {
-        FCRuleRow *row = [[FCRuleRow alloc] initWithRule:nil placeholder:YES
-                                        frame:CGRectMake(12, rowY, w - 24, 36)];
-        row.tag = 9528;
-        [card addSubview:row];
-        rowY += 42;
-    }
+    FCRuleRow *addRow = [[FCRuleRow alloc] initWithRule:nil addedAt:nil
+                                            placeholder:YES
+                                                  frame:CGRectMake(12, rowY, rowW, 48)];
+    addRow.tag = 9528;
+    [scroll addSubview:addRow];
+    rowY += 52;
+    scroll.contentSize = CGSizeMake(w, MAX(rowY, scroll.bounds.size.height));
 
     // 「完成」按钮（保存并关闭）
     UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -4414,6 +4654,8 @@ static UIViewController *FCHostTopVC(void) {
         NSString *wc = NSStringFromClass([w class]);
         if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] ||
             [wc isEqualToString:@"FCDiagWindow"]) continue;
+        if ([wc hasPrefix:@"UIStatusBar"] || [wc hasPrefix:@"UITextEffects"] ||
+            [wc hasPrefix:@"UIRemoteKeyboard"]) continue;
         UIViewController *vc = w.rootViewController;
         if (!vc) continue;
         int guard = 0;
@@ -4746,7 +4988,7 @@ static void FCAppendHeightOwnerDiag(void) {
 
 // 异步收集：原生视图树 + 每个 WKWebView 的 DOM 摘要，全部写进诊断文本框
 static void FCFillDiagnose(void) {
-    FCAppendDiagText(@"===== FC 页面诊断 v61 =====");
+    FCAppendDiagText(@"===== FC 页面诊断 v62 =====");
     FCAppendDiagText([NSString stringWithFormat:@"顶层VC: %@", NSStringFromClass([FCHostTopVC() class]) ?: @"-"]);
     NSArray<NSString *> *diagUserRules = FCUserRules();
     FCAppendDiagText([NSString stringWithFormat:@"用户规则 %lu 条 / 内置命中 %lu / 被挡节点 %lu（累计动作 %lu 轮）%@",
@@ -4976,9 +5218,14 @@ static void FCShowDiagnose(void) {
 
 @interface FCBadgeWindow : UIWindow
 @property (nonatomic, assign) BOOL picking;
+@property (nonatomic, copy) void (^pickConfirmBlock)(void);
 - (void)expandBadgeFrame;
 - (void)collapseToEdge;
+- (void)fcConfirmPick;
+- (void)fcCancelPick;
 @end
+
+static void FCPickConfirmFinish(BOOL confirmed);
 
 static UIView *gFCBadgeBar = nil;
 static UILabel *gFCBadgeLabel = nil;
@@ -5006,8 +5253,12 @@ static CGRect FCDefaultBadgeFrame(void) {
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    return [self pointInside:point withEvent:event] ? self : nil;
+    // v62：必须让确认层的按钮等子视图先拿到触摸；旧实现直接 return self 会吞掉所有子控件。
+    return [super hitTest:point withEvent:event];
 }
+
+- (void)fcConfirmPick { FCPickConfirmFinish(YES); }
+- (void)fcCancelPick { FCPickConfirmFinish(NO); }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     UITouch *t = [touches anyObject];
@@ -5102,10 +5353,100 @@ static CGRect FCDefaultBadgeFrame(void) {
 
 @end
 
+// v62：点选确认层。直接挂在最高层的 FCBadgeWindow 上，不依赖宿主 VC，
+// 因此高层广告窗口/多 Scene 场景下也能稳定显示并接收按钮点击。
+static BOOL gFCPickConfirming = NO;
+
+static void FCPickConfirmFinish(BOOL confirmed) {
+    if (!gFCPickConfirming || !gFCBadgeWindow) return;
+    gFCPickConfirming = NO;
+    for (UIView *v in [gFCBadgeWindow.subviews copy])
+        if (v.tag == 9530) [v removeFromSuperview];
+    void (^blk)(void) = gFCBadgeWindow.pickConfirmBlock;
+    gFCBadgeWindow.pickConfirmBlock = nil;
+    if (confirmed && blk) blk();
+}
+
+static void FCPickConfirmDismiss(void) {
+    if (!gFCBadgeWindow) return;
+    gFCPickConfirming = NO;
+    for (UIView *v in [gFCBadgeWindow.subviews copy])
+        if (v.tag == 9530) [v removeFromSuperview];
+    gFCBadgeWindow.pickConfirmBlock = nil;
+}
+
+static void FCPickConfirmShow(NSString *title, NSString *detail, void (^onConfirm)(void)) {
+    if (!gFCBadgeWindow || !onConfirm || gFCPickConfirming) return;
+    gFCPickConfirming = YES;
+    gFCBadgeWindow.pickConfirmBlock = onConfirm;
+    for (UIView *v in [gFCBadgeWindow.subviews copy])
+        if (v.tag == 9530) [v removeFromSuperview];
+
+    CGRect s = gFCBadgeWindow.bounds;
+    UIView *dim = [[UIView alloc] initWithFrame:s];
+    dim.tag = 9530;
+    dim.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+    dim.userInteractionEnabled = YES;
+    [gFCBadgeWindow addSubview:dim];
+
+    CGFloat w = MIN(s.size.width - 32, 340);
+    CGFloat h = 214;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((s.size.width - w) / 2,
+                                                            (s.size.height - h) / 2, w, h)];
+    card.backgroundColor = [UIColor colorWithRed:0.98 green:0.98 blue:0.99 alpha:1];
+    card.layer.cornerRadius = 14;
+    card.clipsToBounds = YES;
+    [dim addSubview:card];
+
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 32, 24)];
+    t.text = title;
+    t.font = [UIFont boldSystemFontOfSize:15];
+    t.textColor = [UIColor colorWithRed:0.1 green:0.1 blue:0.12 alpha:1];
+    [card addSubview:t];
+
+    UILabel *d = [[UILabel alloc] initWithFrame:CGRectMake(16, 42, w - 32, 112)];
+    d.text = detail;
+    d.numberOfLines = 0;
+    d.font = [UIFont systemFontOfSize:11.5];
+    d.textColor = [UIColor colorWithRed:0.3 green:0.32 blue:0.36 alpha:1];
+    d.lineBreakMode = NSLineBreakByWordWrapping;
+    [card addSubview:d];
+
+    CGFloat bw = (w - 48) / 2;
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    cancel.frame = CGRectMake(16, h - 50, bw, 36);
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:13];
+    cancel.backgroundColor = [UIColor colorWithRed:0.9 green:0.91 blue:0.93 alpha:1];
+    cancel.layer.cornerRadius = 8;
+    [cancel setTitleColor:[UIColor colorWithRed:0.3 green:0.32 blue:0.36 alpha:1]
+                 forState:UIControlStateNormal];
+    [cancel addTarget:gFCBadgeWindow action:@selector(fcCancelPick)
+     forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:cancel];
+
+    UIButton *ok = [UIButton buttonWithType:UIButtonTypeSystem];
+    ok.frame = CGRectMake(32 + bw, h - 50, bw, 36);
+    [ok setTitle:@"确认拦截" forState:UIControlStateNormal];
+    ok.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    ok.backgroundColor = [UIColor colorWithRed:0.2 green:0.55 blue:0.95 alpha:1];
+    ok.layer.cornerRadius = 8;
+    [ok setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [ok addTarget:gFCBadgeWindow action:@selector(fcConfirmPick)
+ forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:ok];
+}
+
 // v8：进入点选——把浮标挪到屏幕顶部让开内容区（浮标原本会盖住上方 banner，导致那一条选不中）
 static CGRect gFCBadgeFrameBeforePick = {0};
+static CGFloat gFCBadgeLevelBeforePick = 0;
 static void FCPickModeEnter(void) {
     if (!gFCBadgeWindow) return;
+    if (!gFCBadgeWindow.picking) {
+        gFCBadgeLevelBeforePick = gFCBadgeWindow.windowLevel;
+        // v62：点选期间高于普通 App/广告 SDK 窗口，确保能接到所有点击；退出时恢复。
+        gFCBadgeWindow.windowLevel = UIWindowLevelAlert + 10000000;
+    }
     // v42：进点选先把所有拦截还原、并冻结扫描——页面回到原始样子才点得到广告。
     // 旧行为下目标广告早被自己压成0，那一片是空白，点下去只能命中外层容器 → 「无法选择广告元素」。
     gFCPickFreeze = YES;
@@ -5124,6 +5465,10 @@ static void FCPickModeEnter(void) {
 
 static void FCPickModeExit(void) {
     if (!gFCBadgeWindow) return;
+    FCPickConfirmDismiss();
+    if (gFCBadgeWindow.picking && gFCBadgeLevelBeforePick > 0) {
+        gFCBadgeWindow.windowLevel = gFCBadgeLevelBeforePick;
+    }
     gFCBadgeWindow.picking = NO;
     // v42：解冻——下一轮扫描按最新的用户规则重新拦截（新存的 tpl:/cls: 规则立即生效）。
     gFCPickFreeze = NO;
@@ -5243,7 +5588,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv61%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv62%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5255,7 +5600,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv61 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv62 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5266,7 +5611,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v61"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v62"
                               message:@"选择操作" preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5849,7 +6194,7 @@ static void FCInstallDeepHooks(void) {
 __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
-        FCLog(@"v61 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v62 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面

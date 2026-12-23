@@ -1,5 +1,5 @@
 //
-//  FCNetPanel.m —— 网络抓包分析面板（v61）
+//  FCNetPanel.m —— 网络抓包分析面板（v62）
 //
 //  UI 结构（单窗口、两级视图，不引入导航栈，避免和宿主 App 的导航打架）：
 //    ┌ 顶部条：关闭 | 清空 | 规则 | 复制 | 模式 | 共享（v59）
@@ -802,7 +802,7 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
 
 - (void)fcRules {
     NSArray<NSDictionary *> *rules = FCNetRules();
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"重写 / 拦截规则"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"重写 / 拦截规则（按添加时间）"
                               message:(rules.count ? [NSString stringWithFormat:@"当前 %lu 条", (unsigned long)rules.count]
                                                    : @"还没有规则")
                               preferredStyle:UIAlertControllerStyleActionSheet];
