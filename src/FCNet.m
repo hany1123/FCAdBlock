@@ -1413,7 +1413,8 @@ static void FCNetShareLoop(void) {
 }
 
 #if TARGET_OS_IPHONE
-static UIBackgroundTaskIdentifier gShareBgTask = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier gShareBgTask;
+static BOOL gShareBgTaskActive = NO;
 static BOOL gShareIdleChanged = NO;
 static BOOL gSharePrevIdleDisabled = NO;
 
@@ -1429,20 +1430,21 @@ static void FCNetShareApplyKeepAwake(BOOL on) {
                 gShareIdleChanged = YES;
             }
             app.idleTimerDisabled = YES;
-            if (gShareBgTask == UIBackgroundTaskInvalid) {
+            if (!gShareBgTaskActive) {
                 gShareBgTask = [app beginBackgroundTaskWithName:@"FCNetShare"
                                               expirationHandler:^{
                     UIApplication *a = [UIApplication sharedApplication];
-                    if (gShareBgTask != UIBackgroundTaskInvalid) {
+                    if (gShareBgTaskActive) {
                         [a endBackgroundTask:gShareBgTask];
-                        gShareBgTask = UIBackgroundTaskInvalid;
+                        gShareBgTaskActive = NO;
                     }
                 }];
+                gShareBgTaskActive = (gShareBgTask != UIBackgroundTaskInvalid);
             }
         } else {
-            if (gShareBgTask != UIBackgroundTaskInvalid) {
+            if (gShareBgTaskActive) {
                 [app endBackgroundTask:gShareBgTask];
-                gShareBgTask = UIBackgroundTaskInvalid;
+                gShareBgTaskActive = NO;
             }
             if (gShareIdleChanged) {
                 app.idleTimerDisabled = gSharePrevIdleDisabled;
