@@ -49,11 +49,11 @@ jobs:
           export THEOS="$HOME/theos"
           # B 版：额外 swizzle 宿主自有广告类
           make clean
-          FC_VARIANT=deep make package FINALPACKAGE=1
-          cp .theos/obj/FCAdBlock.dylib out/FC_Deep_raw.dylib
-          # A 版：零 hook（主交付，deb 也用它）
-          make clean
           make package FINALPACKAGE=1
+          cp .theos/obj/FCAdBlock.dylib out/FC_Deep_raw.dylib
+          # A 版：零 hook 对照版
+          make clean
+          FC_VARIANT=pure make package FINALPACKAGE=1
           cp .theos/obj/FCAdBlock.dylib out/FC_Pure_raw.dylib
           cp packages/*.deb out/deb/ 2>/dev/null || true
 
