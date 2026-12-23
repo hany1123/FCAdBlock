@@ -1,5 +1,5 @@
 //
-//  FCNet.h —— 进程内网络取证 / 重写 / 拦截（v60）
+//  FCNet.h —— 进程内网络取证 / 重写 / 拦截（v61）
 //
 //  为什么能在进程内看到明文：dylib 注入在目标 App 的进程里，TLS 早就在这个进程内解完了，
 // 我们看到的是「解密之后、加密之前」的数据。所以不需要装证书、不需要代理，
@@ -152,11 +152,23 @@ void FCNetRegisterEarly(void);
 // 在手机进程内起一个只读 HTTP 服务（BSD socket，不经过 NSURLProtocol，不会自我递归）。
 // 同一 Wi-Fi / 热点下，电脑浏览器打开 FCNetShareURLString() 即可查看、下载 JSONL。
 // 只读、带随机 token、默认脱敏；?raw=1 返回原始头/体（分析 mtop 签名时用）。
+//
+// v61：修复“显示地址但电脑打不开”：
+//   · 端口 18765 被其它已注入 App 占用时自动顺延到 18766..18780，并以实际端口生成地址；
+//   · 只把 Wi-Fi(en*) / 热点(bridge*) 的私网 IPv4 作为地址，不再把 VPN(utun*) / 蜂窝(pdp_ip*) 当 LAN IP；
+//   · 开启共享时保持屏幕常亮并申请后台任务，尽量延长 App 在前台/后台的可服务时间；
+//   · 接受连接的 socket 设置 SO_NOSIGPIPE，浏览器中途断开不会把宿主 App 带崩；
+//   · 新增无需 token 的 /ping 与状态接口，方便确认端口是否真的在监听。
 BOOL FCNetShareEnabled(void);
+BOOL FCNetShareRunning(void);
 void FCNetSetShareEnabled(BOOL on);
 NSUInteger FCNetSharePort(void);
+NSString *FCNetShareLastError(void);
 NSString *FCNetShareToken(void);
+NSArray<NSString *> *FCNetShareURLs(void);
 NSString *FCNetShareURLString(void);
+NSString *FCNetShareStatusText(void);
+void FCNetShowSharePanel(void);
 void FCNetShareBootstrap(void);
 NSData *FCNetRecordsJSONData(BOOL mask);       // 全部记录 → JSON 数组
 NSString *FCNetRecordsJSONL(BOOL mask);        // 全部记录 → JSON Lines

@@ -1,5 +1,5 @@
 //
-//  FCNetPanel.m —— 网络抓包分析面板（v60）
+//  FCNetPanel.m —— 网络抓包分析面板（v61）
 //
 //  UI 结构（单窗口、两级视图，不引入导航栈，避免和宿主 App 的导航打架）：
 //    ┌ 顶部条：关闭 | 清空 | 规则 | 复制 | 模式 | 共享（v59）
@@ -468,8 +468,12 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
     NSUInteger hot = 0;
     for (FCNetRecord *r in self.rows) if (r.suspectScore >= 3) hot++;
     NSString *tail = hot ? [NSString stringWithFormat:@" · 可疑 %lu", (unsigned long)hot] : @"";
-    NSString *share = FCNetShareEnabled()
-        ? [NSString stringWithFormat:@" · 共享 :%u", (unsigned)FCNetSharePort()] : @"";
+    NSString *share = @"";
+    if (FCNetShareEnabled()) {
+        share = FCNetShareRunning()
+            ? [NSString stringWithFormat:@" · 共享 :%u", (unsigned)FCNetSharePort()]
+            : @" · 共享启动失败";
+    }
     self.statusLabel.text = [NSString stringWithFormat:
         @"%@ · 接管 %lu · 记录 %lu%@%@",
         mode,
@@ -525,37 +529,7 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
 
 // v59：局域网导出——电脑浏览器直接看/下载抓包，不用电脑做代理
 - (void)fcShare {
-    BOOL on = FCNetShareEnabled();
-    NSString *url = FCNetShareURLString();
-    NSString *msg = on
-        ? [NSString stringWithFormat:@"同一 Wi-Fi / 热点下，电脑浏览器打开：\n%@\n\n/records=JSON，/export=JSONL，/info=状态。\n默认脱敏；末尾加 &raw=1 看原始头/体。", url]
-        : @"开启后在手机局域网监听 18765 端口，电脑浏览器可直接查看和下载抓包记录。\n仅同一局域网可访问，带随机 token，默认脱敏。";
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:(on ? @"📡 局域网导出（已开启）" : @"📡 局域网导出")
-        message:msg preferredStyle:UIAlertControllerStyleAlert];
-    if (on) {
-        [ac addAction:[UIAlertAction actionWithTitle:@"复制地址" style:UIAlertActionStyleDefault
-                     handler:^(UIAlertAction *a){
-                         [UIPasteboard generalPasteboard].string = url;
-                         [self toast:@"已复制导出地址"];
-                     }]];
-        [ac addAction:[UIAlertAction actionWithTitle:@"关闭共享" style:UIAlertActionStyleDestructive
-                     handler:^(UIAlertAction *a){
-                         FCNetSetShareEnabled(NO);
-                         [self reloadRows];
-                         [self toast:@"已关闭局域网导出"];
-                     }]];
-    } else {
-        [ac addAction:[UIAlertAction actionWithTitle:@"开启共享" style:UIAlertActionStyleDefault
-                     handler:^(UIAlertAction *a){
-                         FCNetSetShareEnabled(YES);
-                         [self reloadRows];
-                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                                        dispatch_get_main_queue(), ^{ [self fcShare]; });
-                     }]];
-    }
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    [self fcPresent:ac];
+    FCNetShowSharePanel();
 }
 
 - (void)fcCopyAll {
@@ -1176,4 +1150,85 @@ void FCNetRefreshPanelIfVisible(void) {
         gLastRefresh = now;
         [(FCNetVC *)gNetVC reloadRows];
     });
+}
+
+#pragma mark - v61：局域网导出面板
+
+static UIViewController *FCNetSharePresenter(void) {
+    if (gNetWin && gNetVC && !gNetWin.hidden) return (UIViewController *)gNetVC;
+    UIWindow *key = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.isKeyWindow) { key = w; break; }
+    }
+    if (!key) key = [UIApplication sharedApplication].windows.firstObject;
+    UIViewController *vc = key.rootViewController;
+    if (!vc) return nil;
+    // 不把 UIAlertController 当 presenter，等它退场后由重试逻辑再弹。
+    while (vc.presentedViewController &&
+           ![vc.presentedViewController isKindOfClass:[UIAlertController class]]) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static UIAlertController *FCNetShareAlertController(void) {
+    BOOL on = FCNetShareEnabled();
+    BOOL running = FCNetShareRunning();
+    NSString *title = !on ? @"📡 局域网导出"
+                          : (running ? @"📡 局域网导出（已开启）" : @"📡 局域网导出（启动失败）");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+        message:FCNetShareStatusText() preferredStyle:UIAlertControllerStyleAlert];
+    if (on) {
+        NSArray<NSString *> *urls = running ? FCNetShareURLs() : @[];
+        if (running && urls.count) {
+            [ac addAction:[UIAlertAction actionWithTitle:@"复制地址" style:UIAlertActionStyleDefault
+                         handler:^(UIAlertAction *a){
+                             [UIPasteboard generalPasteboard].string =
+                                 [urls componentsJoinedByString:@"\n"];
+                         }]];
+        }
+        if (!running) {
+            [ac addAction:[UIAlertAction actionWithTitle:@"重试启动" style:UIAlertActionStyleDefault
+                         handler:^(UIAlertAction *a){
+                             FCNetSetShareEnabled(YES);
+                             FCNetRefreshPanelIfVisible();
+                             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                                            dispatch_get_main_queue(), ^{ FCNetShowSharePanel(); });
+                         }]];
+        }
+        [ac addAction:[UIAlertAction actionWithTitle:@"关闭共享" style:UIAlertActionStyleDestructive
+                     handler:^(UIAlertAction *a){
+                         FCNetSetShareEnabled(NO);
+                         FCNetRefreshPanelIfVisible();
+                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                                        dispatch_get_main_queue(), ^{ FCNetShowSharePanel(); });
+                     }]];
+    } else {
+        [ac addAction:[UIAlertAction actionWithTitle:@"开启共享" style:UIAlertActionStyleDefault
+                     handler:^(UIAlertAction *a){
+                         FCNetSetShareEnabled(YES);
+                         FCNetRefreshPanelIfVisible();
+                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                                        dispatch_get_main_queue(), ^{ FCNetShowSharePanel(); });
+                     }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    return ac;
+}
+
+static void FCNetShowSharePanelAttempt(NSInteger n) {
+    UIViewController *vc = FCNetSharePresenter();
+    if (!vc) return;
+    if (vc.presentedViewController) {
+        if (n >= 8) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ FCNetShowSharePanelAttempt(n + 1); });
+        return;
+    }
+    [vc presentViewController:FCNetShareAlertController() animated:YES completion:nil];
+}
+
+void FCNetShowSharePanel(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ FCNetShowSharePanelAttempt(0); });
 }

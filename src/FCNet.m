@@ -1,5 +1,5 @@
 //
-//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v60）
+//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v61）
 //  设计说明见 FCNet.h 顶部注释。
 //
 //  几条硬约束（都是真机上踩过的）：
@@ -10,6 +10,7 @@
 //   4. 所有改写只在「命中用户规则」时发生，没命中就完全透传——这是「不影响正常网络」的底线。
 //
 #import "FCNet.h"
+#import <TargetConditionals.h>
 #import <objc/runtime.h>
 #import <sys/socket.h>
 #import <sys/time.h>
@@ -19,6 +20,8 @@
 #import <ifaddrs.h>
 #import <net/if.h>
 #import <errno.h>
+#import <sys/select.h>
+#import <string.h>
 
 #pragma mark - 全局状态
 
@@ -1024,6 +1027,7 @@ static void FCNetInstallHooks(void) {
 static NSString * const kFCNetShareKey      = @"FCNetShare_v1";
 static NSString * const kFCNetShareTokenKey = @"FCNetShareToken_v1";
 static const uint16_t kFCNetSharePort = 18765;
+static const uint16_t kFCNetSharePortCount = 16;
 
 static NSObject *FCShareLock(void) {
     static NSObject *lock = nil;
@@ -1034,12 +1038,26 @@ static NSObject *FCShareLock(void) {
 
 static int gShareFD = -1;
 static BOOL gShareRunning = NO;
+static uint16_t gSharePort = kFCNetSharePort;
+static NSString *gShareLastError = nil;
 
 BOOL FCNetShareEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetShareKey];
 }
 
-NSUInteger FCNetSharePort(void) { return kFCNetSharePort; }
+BOOL FCNetShareRunning(void) {
+    @synchronized (FCShareLock()) { return gShareRunning; }
+}
+
+NSUInteger FCNetSharePort(void) {
+    @synchronized (FCShareLock()) {
+        return gShareRunning ? (NSUInteger)gSharePort : (NSUInteger)kFCNetSharePort;
+    }
+}
+
+NSString *FCNetShareLastError(void) {
+    @synchronized (FCShareLock()) { return gShareLastError ?: @""; }
+}
 
 NSString *FCNetShareToken(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -1052,31 +1070,107 @@ NSString *FCNetShareToken(void) {
     return t;
 }
 
-static NSString *FCNetLocalIP(void) {
-    struct ifaddrs *addrs = NULL;
-    NSString *ip = nil;
-    if (getifaddrs(&addrs) == 0) {
-        for (struct ifaddrs *a = addrs; a; a = a->ifa_next) {
-            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
-            if (!(a->ifa_flags & IFF_UP)) continue;
-            if (strncmp(a->ifa_name, "lo", 2) == 0) continue;
-            char buf[INET_ADDRSTRLEN] = {0};
-            struct sockaddr_in *sin = (struct sockaddr_in *)a->ifa_addr;
-            if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
-            NSString *cand = [NSString stringWithUTF8String:buf];
-            if ([cand hasPrefix:@"169.254."]) continue;
-            BOOL en0 = (strcmp(a->ifa_name, "en0") == 0);
-            if (!ip || en0) ip = cand;
-            if (en0) break;
-        }
-        freeifaddrs(addrs);
+// v61：只把真实 Wi-Fi / 热点网卡当作 LAN 地址。
+// 旧实现会在没有 en0 时兜底到 utun*/pdp_ip*，把 VPN 或蜂窝地址显示给电脑，
+// 电脑当然连不上；这类接口必须排除。
+static BOOL FCNetIsVirtualInterface(const char *name) {
+    if (!name) return YES;
+    static const char *skip[] = {
+        "lo", "utun", "ipsec", "ppp", "pdp_ip", "awdl", "llw",
+        "anpi", "gif", "stf", "vlan", "iptap", "tap", "tun"
+    };
+    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
+        if (strncmp(name, skip[i], strlen(skip[i])) == 0) return YES;
     }
-    return ip ?: @"127.0.0.1";
+    return NO;
+}
+
+static BOOL FCNetIPv4IsLAN(struct in_addr addr) {
+    uint32_t v = ntohl(addr.s_addr);
+    if ((v & 0xFF000000U) == 0x0A000000U) return YES;   // 10.0.0.0/8
+    if ((v & 0xFFF00000U) == 0xAC100000U) return YES;   // 172.16.0.0/12
+    if ((v & 0xFFFF0000U) == 0xC0A80000U) return YES;   // 192.168.0.0/16
+    if ((v & 0xFFC00000U) == 0x64400000U) return YES;   // 100.64.0.0/10
+    return NO;
+}
+
+static NSArray<NSString *> *FCNetLocalIPs(void) {
+    NSMutableArray<NSString *> *en0 = [NSMutableArray array];
+    NSMutableArray<NSString *> *en  = [NSMutableArray array];
+    NSMutableArray<NSString *> *bridge = [NSMutableArray array];
+    struct ifaddrs *addrs = NULL;
+    if (getifaddrs(&addrs) != 0) return @[];
+    for (struct ifaddrs *a = addrs; a; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET) continue;
+        if (!(a->ifa_flags & IFF_UP) || !(a->ifa_flags & IFF_RUNNING)) continue;
+        if (FCNetIsVirtualInterface(a->ifa_name)) continue;
+        BOOL isEn = (strncmp(a->ifa_name, "en", 2) == 0);
+        BOOL isBridge = (strncmp(a->ifa_name, "bridge", 6) == 0);
+        if (!isEn && !isBridge) continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)a->ifa_addr;
+        if (!FCNetIPv4IsLAN(sin->sin_addr)) continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+        NSString *cand = [NSString stringWithUTF8String:buf];
+        if (!cand.length || [cand hasPrefix:@"169.254."]) continue;
+        NSMutableArray<NSString *> *dst = (strcmp(a->ifa_name, "en0") == 0) ? en0
+                                        : (isEn ? en : bridge);
+        if (![dst containsObject:cand]) [dst addObject:cand];
+    }
+    freeifaddrs(addrs);
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    [out addObjectsFromArray:en0];
+    [out addObjectsFromArray:en];
+    [out addObjectsFromArray:bridge];
+    return out;
+}
+
+NSArray<NSString *> *FCNetShareURLs(void) {
+    NSArray<NSString *> *ips = FCNetLocalIPs();
+    if (!ips.count) return @[];
+    uint16_t port = (uint16_t)FCNetSharePort();
+    NSString *token = FCNetShareToken();
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:ips.count];
+    for (NSString *ip in ips) {
+        [out addObject:[NSString stringWithFormat:@"http://%@:%u/?token=%@",
+                        ip, (unsigned)port, token]];
+    }
+    return out;
 }
 
 NSString *FCNetShareURLString(void) {
-    return [NSString stringWithFormat:@"http://%@:%u/?token=%@",
-            FCNetLocalIP(), (unsigned)kFCNetSharePort, FCNetShareToken()];
+    NSString *first = FCNetShareURLs().firstObject;
+    if (first.length) return first;
+    return [NSString stringWithFormat:@"http://127.0.0.1:%u/?token=%@",
+            (unsigned)FCNetSharePort(), FCNetShareToken()];
+}
+
+NSString *FCNetShareStatusText(void) {
+    if (!FCNetShareEnabled()) {
+        return @"开启后手机在局域网监听 18765 端口（被占用时自动顺延），电脑浏览器可直接查看和下载抓包记录。\n"
+                "仅同一局域网可访问，带随机 token，默认脱敏。";
+    }
+    if (!FCNetShareRunning()) {
+        NSString *err = FCNetShareLastError();
+        return [NSString stringWithFormat:@"共享开关已开，但监听服务没有启动：%@\n请点「重试启动」。",
+                err.length ? err : @"未知原因"];
+    }
+    NSArray<NSString *> *urls = FCNetShareURLs();
+    if (!urls.count) {
+        return [NSString stringWithFormat:
+                @"服务已在端口 %u 监听，但没有检测到 Wi-Fi / 热点局域网地址。\n"
+                 "请确认手机连接的是 Wi-Fi（不是只有 VPN/蜂窝），并保持本 App 在前台。\n"
+                 "如果手机开了 VPN，请先关闭 VPN 再试。",
+                (unsigned)FCNetSharePort()];
+    }
+    NSString *bundle = [[NSBundle mainBundle] bundleIdentifier] ?: @"";
+    NSMutableString *s = [NSMutableString stringWithFormat:
+        @"同一 Wi-Fi / 热点下，电脑浏览器打开：\n%@\n\n", [urls componentsJoinedByString:@"\n"]];
+    [s appendFormat:@"当前服务：%@（端口 %u）\n", bundle, (unsigned)FCNetSharePort()];
+    [s appendString:@"连通性测试：浏览器打开 http://手机IP:端口/ping（无需 token）\n"
+                   @"注意：手机保持本 App 前台且屏幕常亮；电脑不要开 VPN；路由器若开启 AP 隔离需关闭。\n"
+                   @"多个 App 同时共享时端口会自动顺延，以本页地址为准。"];
+    return s;
 }
 
 static NSString *FCNetJSONBodyString(NSData *d, BOOL mask) {
@@ -1141,7 +1235,8 @@ static NSString *FCNetShareHTML(void) {
            "th{background:#fafafa;position:sticky;top:44px}tr.r{cursor:pointer}tr.r:hover{background:#f0f7ff}.hot{color:#c22;font-weight:600}.m{color:#666}"
            "pre{white-space:pre-wrap;word-break:break-all;margin:0;font:11px/1.5 ui-monospace,monospace;background:#fafafa;padding:8px;border-radius:6px}"
            "#d{padding:10px 14px}#d pre{margin:6px 0 12px}</style></head><body>"
-           "<header><b>FCAdBlock v60 抓包</b><input id=q placeholder=\"过滤 域名/路径/方法\"><button onclick=\"load()\">刷新</button>"
+           "<header><b>FCAdBlock v61 抓包</b><span id=app style=\"color:#9cf;font-size:11px\"></span>"
+           "<input id=q placeholder=\"过滤 域名/路径/方法\"><button onclick=\"load()\">刷新</button>"
            "<button onclick=\"location.href='/export?token='+T\">下载JSONL</button><span id=s></span></header>"
            "<div id=d></div><table id=t><thead><tr><th>#</th><th>方法</th><th>地址</th><th>状态</th><th>大小</th><th>备注</th></tr></thead><tbody id=b></tbody></table>"
            "<script>var T=new URLSearchParams(location.search).get('token')||'';var R=[];"
@@ -1154,7 +1249,10 @@ static NSString *FCNetShareHTML(void) {
            "tr.onclick=function(){show(r)};b.appendChild(tr)});document.getElementById('s').textContent=n+'/'+R.length}"
            "function show(r){var d=document.getElementById('d');d.innerHTML='<b>'+esc(r.method+' '+r.url)+'</b><div class=m>'+esc(r.time)+' · '+r.status+' · '+r.costMs+'ms · '+esc(r.note||'')+'</div>'+sec('请求头',r.reqHeaders)+sec('请求体',r.reqBody)+sec('响应头',r.respHeaders)+sec('响应体',r.respBody);window.scrollTo(0,0)}"
            "function sec(t,v){if(!v)return '';if(typeof v==='object')v=JSON.stringify(v,null,2);return '<h4>'+t+'</h4><pre>'+esc(v)+'</pre>'}"
-           "document.getElementById('q').oninput=render;load();setInterval(load,3000);</script></body></html>";
+           "document.getElementById('q').oninput=render;load();setInterval(load,3000);"
+           "fetch('/info?token='+encodeURIComponent(T)).then(r=>r.json()).then(i=>{"
+           "document.getElementById('app').textContent=(i.appName||i.bundle||'')+' :'+i.port"
+           "}).catch(function(){});</script></body></html>";
 }
 
 static void FCNetShareSend(int fd, int code, const char *status, const char *ctype,
@@ -1182,6 +1280,10 @@ static void FCNetShareReplyJSON(int fd, int code, const char *status, NSData *bo
 }
 
 static void FCNetShareHandle(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     struct timeval tv = { 3, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     char buf[8192];
@@ -1204,6 +1306,21 @@ static void FCNetShareHandle(int fd) {
     if (qr.location != NSNotFound) {
         path = [target substringToIndex:qr.location];
         query = [target substringFromIndex:qr.location + 1];
+    }
+    // v61：无需 token 的连通性探测，用来区分“网络不通”和“token/页面问题”。
+    if ([path isEqualToString:@"/ping"]) {
+        NSDictionary *info = @{
+            @"ok": @YES, @"app": @"FCAdBlock", @"version": @"v61",
+            @"port": @(FCNetSharePort()),
+            @"bundle": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
+        };
+        NSData *b = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil] ?: [NSData data];
+        FCNetShareReplyJSON(fd, 200, "OK", b);
+        return;
+    }
+    if ([path isEqualToString:@"/favicon.ico"]) {
+        FCNetShareSend(fd, 204, "No Content", "image/x-icon", [NSData data], NULL);
+        return;
     }
     NSString *token = nil;
     BOOL raw = NO;
@@ -1240,11 +1357,16 @@ static void FCNetShareHandle(int fd) {
         FCNetShareSend(fd, 200, "OK", "application/x-ndjson; charset=utf-8", b,
                        "Content-Disposition: attachment; filename=\"fcnet.jsonl\"");
     } else if ([path isEqualToString:@"/info"]) {
+        NSString *appName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+        if (!appName.length) appName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"];
         NSDictionary *info = @{
-            @"app": @"FCAdBlock", @"version": @"v60",
+            @"app": @"FCAdBlock", @"version": @"v61",
             @"bundle": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
+            @"appName": appName ?: @"",
             @"records": @(FCNetRecordCount()),
-            @"port": @(kFCNetSharePort),
+            @"port": @(FCNetSharePort()),
+            @"running": @(FCNetShareRunning()),
+            @"urls": FCNetShareURLs(),
             @"collecting": @(FCNetEnabled()),
             @"listenOnly": @(FCNetListenOnly()),
         };
@@ -1263,6 +1385,19 @@ static void FCNetShareLoop(void) {
             if (!gShareRunning || gShareFD < 0) break;
             fd = gShareFD;
         }
+        // v61：用 select 等 1 秒，避免关闭共享时 accept 永久阻塞。
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval wait = { 1, 0 };
+        int sel = select(fd + 1, &rfds, NULL, NULL, &wait);
+        if (sel < 0) {
+            if (errno == EINTR) continue;
+            @synchronized (FCShareLock()) { if (!gShareRunning) break; }
+            usleep(100 * 1000);
+            continue;
+        }
+        if (sel == 0) continue;
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
         int c = accept(fd, (struct sockaddr *)&cli, &clen);
@@ -1277,26 +1412,89 @@ static void FCNetShareLoop(void) {
     }
 }
 
+#if TARGET_OS_IPHONE
+static UIBackgroundTaskIdentifier gShareBgTask = UIBackgroundTaskInvalid;
+static BOOL gShareIdleChanged = NO;
+static BOOL gSharePrevIdleDisabled = NO;
+
+// v61：共享期间保持屏幕常亮，并申请一段后台任务时间。
+// 注意：iOS 切到后台后仍会很快挂起进程，最稳的用法是让本 App 留在前台。
+static void FCNetShareApplyKeepAwake(BOOL on) {
+    void (^work)(void) = ^{
+        UIApplication *app = [UIApplication sharedApplication];
+        if (!app) return;
+        if (on) {
+            if (!gShareIdleChanged) {
+                gSharePrevIdleDisabled = app.idleTimerDisabled;
+                gShareIdleChanged = YES;
+            }
+            app.idleTimerDisabled = YES;
+            if (gShareBgTask == UIBackgroundTaskInvalid) {
+                gShareBgTask = [app beginBackgroundTaskWithName:@"FCNetShare"
+                                              expirationHandler:^{
+                    UIApplication *a = [UIApplication sharedApplication];
+                    if (gShareBgTask != UIBackgroundTaskInvalid) {
+                        [a endBackgroundTask:gShareBgTask];
+                        gShareBgTask = UIBackgroundTaskInvalid;
+                    }
+                }];
+            }
+        } else {
+            if (gShareBgTask != UIBackgroundTaskInvalid) {
+                [app endBackgroundTask:gShareBgTask];
+                gShareBgTask = UIBackgroundTaskInvalid;
+            }
+            if (gShareIdleChanged) {
+                app.idleTimerDisabled = gSharePrevIdleDisabled;
+                gShareIdleChanged = NO;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+#else
+static void FCNetShareApplyKeepAwake(BOOL on) { (void)on; }
+#endif
+
 static BOOL FCNetShareStart(void) {
     @synchronized (FCShareLock()) {
         if (gShareRunning) return YES;
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) return NO;
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(kFCNetSharePort);
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
-            close(fd);
-            return NO;
+        int lastErrno = EADDRINUSE;
+        for (uint16_t i = 0; i < kFCNetSharePortCount; i++) {
+            uint16_t port = (uint16_t)(kFCNetSharePort + i);
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) { lastErrno = errno; break; }
+            int one = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(port);
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0) {
+                lastErrno = errno;
+                close(fd);
+                if (lastErrno == EADDRINUSE) continue;
+                break;
+            }
+            gShareFD = fd;
+            gSharePort = port;
+            gShareRunning = YES;
+            gShareLastError = nil;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ FCNetShareLoop(); });
+            FCNetShareApplyKeepAwake(YES);
+            return YES;
         }
-        gShareFD = fd;
-        gShareRunning = YES;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ FCNetShareLoop(); });
-        return YES;
+        NSString *reason = [NSString stringWithUTF8String:strerror(lastErrno)];
+        gShareLastError = [NSString stringWithFormat:@"端口 %u-%u 均无法监听（errno=%d：%@）",
+                           (unsigned)kFCNetSharePort,
+                           (unsigned)(kFCNetSharePort + kFCNetSharePortCount - 1),
+                           lastErrno, reason ?: @"未知错误"];
+        return NO;
     }
 }
 
@@ -1306,11 +1504,14 @@ static void FCNetShareStop(void) {
         gShareRunning = NO;
         fd = gShareFD;
         gShareFD = -1;
+        gSharePort = kFCNetSharePort;
+        gShareLastError = nil;
     }
     if (fd >= 0) {
         shutdown(fd, SHUT_RDWR);
         close(fd);
     }
+    FCNetShareApplyKeepAwake(NO);
 }
 
 void FCNetShareBootstrap(void) {
@@ -1327,7 +1528,7 @@ void FCNetSetShareEnabled(BOOL on) {
         if (FCNetShareStart())
             NSLog(@"[FCAdBlock] 局域网导出已开启：%@", FCNetShareURLString());
         else
-            NSLog(@"[FCAdBlock] 局域网导出启动失败（端口 %u 可能被占用）", (unsigned)kFCNetSharePort);
+            NSLog(@"[FCAdBlock] 局域网导出启动失败：%@", FCNetShareLastError());
     } else {
         FCNetShareStop();
         NSLog(@"[FCAdBlock] 局域网导出已关闭");
