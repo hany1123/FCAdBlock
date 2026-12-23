@@ -579,6 +579,7 @@ static void FCShowDiagnose(void);   // v14：页面结构诊断面板
 static void FCAppendDiagText(NSString *s);
 static UIView *FCCardShellForHide(UIView *hit);   // v25：隐藏时找整块卡片外壳
 static UIView *FCCardContainerFrom(UIView *hit, BOOL allowWideMatch);  // v60/v64：卡片容器查找
+static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem);  // v64：防点选扩张误杀
 static void FCRemoveEmptyShellIfNeeded(UIView *removedFrom, NSString *rule);  // v26：空壳父容器清理
 static void FCZeroSourceRoot(UIView *root, NSString *tpl);   // v34：源头模板压0
 static void FCZeroSourceRootIfBlocked(UIView *v);            // v34：扫描阶段判定+压0
@@ -2675,6 +2676,9 @@ static BOOL FCRecordRuleStillValid(FCFlattenRecord *rec, NSArray<NSString *> *ru
 // 只在 DX/布局引擎把 frame 改回非0时才重设，避免每轮无谓赋值触发 DX 内部 KVO。
 static void FCForceZeroFrame(UIView *v) {
     if (!v) return;
+    if (!v.hidden) {
+        @try { v.hidden = YES; } @catch (NSException *e) { }
+    }
     CGRect f = v.frame;
     if (f.size.width > 0.5 || f.size.height > 0.5)
         v.frame = CGRectMake(f.origin.x, f.origin.y, 0, 0);
@@ -2688,6 +2692,9 @@ static void FCRestoreZeroRecord(FCFlattenRecord *rec) {
     if (!v) return;
     // v46：还原的同时撤销「行高归零」登记——否则规则删了、内容回来了，那一行还是 0 高度。
     FCUnmarkRowZero(v);
+    if (v.hidden) {
+        @try { v.hidden = NO; } @catch (NSException *e) { }
+    }
     v.frame = rec.originalFrame;
     v.alpha = rec.originalAlpha;
     v.clipsToBounds = rec.originalClips;
@@ -2776,6 +2783,8 @@ static CGFloat FCWhiteSpaceEstimate(void) {
 // v32：每轮扫描开头重新施加所有压0压制——DX 引擎下一帧重设 frame 后由这里压回。
 // 这是压0模式能对抗「重绘复现」的核心：节点一直在树里，扫描器每轮都能找到它。
 static void FCReapplyAllZeroFrames(void) {
+    // v64：预览/暂停期间让被压节点显形，松手/退出后再统一压制。
+    BOOL suppressed = FCAutoBlockSuspended();
     // v44：大块免压开关打开后，把「已经压掉的」大块逐步还原。
     // 不做这一步，开关只对「新命中」生效，之前压的 155pt 大位照样留着白——等于没开。
     if (FCBigBlockPassOn()) {
@@ -2803,7 +2812,9 @@ static void FCReapplyAllZeroFrames(void) {
     for (FCFlattenRecord *rec in gFCFlattened) {
         if (rec.zeroCollapsed && rec.view) {
             CGRect f = rec.view.frame;
-            if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01) {
+            if (suppressed) {
+                if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
+            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
             }
@@ -2813,7 +2824,9 @@ static void FCReapplyAllZeroFrames(void) {
     for (FCFlattenRecord *rec in gFCSourceZeroed) {
         if (rec.view) {
             CGRect f = rec.view.frame;
-            if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01) {
+            if (suppressed) {
+                if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
+            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
             }
@@ -2823,7 +2836,9 @@ static void FCReapplyAllZeroFrames(void) {
     for (FCFlattenRecord *rec in gFCShellZeroed) {
         if (rec.view) {
             CGRect f = rec.view.frame;
-            if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01) {
+            if (suppressed) {
+                if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
+            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
             }
@@ -2833,7 +2848,9 @@ static void FCReapplyAllZeroFrames(void) {
     for (FCFlattenRecord *rec in gFRotorZeroed) {
         if (rec.view) {
             CGRect f = rec.view.frame;
-            if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01) {
+            if (suppressed) {
+                if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
+            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
             }
