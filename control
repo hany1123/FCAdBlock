@@ -1,6 +1,6 @@
 Package: cn.fc.adblock
 Name: FCAdBlock
-Version: 1.0.64
+Version: 1.0.65
 Architecture: iphoneos-arm64
 Description: Ad blocker for HiveConsumer (Fengchao), Taobao and general apps. Pure/dynamic two variants.
 Maintainer: hany1123

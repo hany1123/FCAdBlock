@@ -1,5 +1,5 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v64（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v65（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
 //  v52 相对 v51（老大原话：「可以使用所有 app，根据页面上的元素点击隐藏内容，所以不能按一个 app
 //  的框架写死；另外把通过网络接口抓包的功能进行加强…可以对数据进行重写、请求拦截等各种操作」）
@@ -578,8 +578,8 @@ static void FCPickModeExit(void);
 static void FCShowDiagnose(void);   // v14：页面结构诊断面板
 static void FCAppendDiagText(NSString *s);
 static UIView *FCCardShellForHide(UIView *hit);   // v25：隐藏时找整块卡片外壳
-static UIView *FCCardContainerFrom(UIView *hit, BOOL allowWideMatch);  // v60/v64：卡片容器查找
-static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem);  // v64：防点选扩张误杀
+static UIView *FCCardContainerFrom(UIView *hit, BOOL allowWideMatch);  // v60/v65：卡片容器查找
+static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem);  // v65：防点选扩张误杀
 static void FCRemoveEmptyShellIfNeeded(UIView *removedFrom, NSString *rule);  // v26：空壳父容器清理
 static void FCZeroSourceRoot(UIView *root, NSString *tpl);   // v34：源头模板压0
 static void FCZeroSourceRootIfBlocked(UIView *v);            // v34：扫描阶段判定+压0
@@ -700,7 +700,7 @@ static NSString * const FCPickJSFmt =
 static NSString * const FCUserRulesKey = @"FCAdBlockUserRules_v3";  // 保留 key，延续已存规则
 static NSString * const FCRuleMetaKey  = @"FCAdBlockRuleMeta_v1";
 
-// v64：规则添加时间元数据（规则串 → 时间戳）。规则数组本身仍按添加顺序追加，
+// v65：规则添加时间元数据（规则串 → 时间戳）。规则数组本身仍按添加顺序追加，
 // 元数据只负责显示与排序；旧版本规则没有时间时显示「历史规则」，不伪造时间。
 static NSString *FCRuleMetaFilePath(void) {
     NSString *dir = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES).firstObject;
@@ -860,7 +860,7 @@ static NSArray<NSString *> *FCUserRules(void) {
     return @[];
 }
 
-// v64：按添加时间升序（旧规则在前，同时间按原数组顺序）。规则面板按此顺序展示。
+// v65：按添加时间升序（旧规则在前，同时间按原数组顺序）。规则面板按此顺序展示。
 static NSArray<NSString *> *FCUserRulesSorted(void) {
     NSArray<NSString *> *rules = FCUserRules();
     if (rules.count < 2) return rules;
@@ -913,7 +913,7 @@ static void FCSetUserRules(NSArray *rules) {
     [[NSUserDefaults standardUserDefaults] synchronize];
     // v10：双保险写文件（原子写），NSUserDefaults 被清时仍能恢复
     [clean writeToFile:FCRulesFilePath() atomically:YES];
-    FCPruneRuleMeta(clean);   // v64：删规则时同步清理时间元数据
+    FCPruneRuleMeta(clean);   // v65：删规则时同步清理时间元数据
 }
 
 static NSString *FCJSSafe(NSString *s) {
@@ -957,11 +957,14 @@ static BOOL FCRuleIsJunk(NSString *rule) {
 static void FCAddUserRule(NSString *raw) {
     NSString *rule = FCJSSafe(raw);
     if (rule.length < 2) return;
-    if (FCIsUnsafeClassRule(rule)) { FCLog(@"拒绝危险 class 规则：%@", rule); return; }   // v7
-    // v43：入口拦垃圾规则（误点产生的复合串/状态词），避免越点越乱
-    if (FCRuleIsJunk(rule)) { FCLog(@"拒绝垃圾规则（误点产物）：%@", rule); return; }
+    // v65：@@ 例外白名单（uBlock 模型）——不按危险/垃圾规则过滤，原样保存。
+    if (![rule hasPrefix:@"@@"]) {
+        if (FCIsUnsafeClassRule(rule)) { FCLog(@"拒绝危险 class 规则：%@", rule); return; }   // v7
+        // v43：入口拦垃圾规则（误点产生的复合串/状态词），避免越点越乱
+        if (FCRuleIsJunk(rule)) { FCLog(@"拒绝垃圾规则（误点产物）：%@", rule); return; }
+    }
     NSMutableArray *a = [NSMutableArray arrayWithArray:FCUserRules()];
-    BOOL isFingerprint = [rule hasPrefix:@"sel:"] || [rule hasPrefix:@"cls:"] ||
+    BOOL isFingerprint = [rule hasPrefix:@"@@"] || [rule hasPrefix:@"sel:"] || [rule hasPrefix:@"cls:"] ||
                          [rule hasPrefix:@"pos:"] || [rule hasPrefix:@"img:"] ||
                          [rule hasPrefix:@"path:"] ||                // v52：结构指纹精确去重
                          [rule hasPrefix:@"tpl:"] ||                 // v29：模板指纹精确去重
@@ -975,7 +978,7 @@ static void FCAddUserRule(NSString *raw) {
     [a addObject:rule];
     if (a.count > 40) [a removeObjectsInRange:NSMakeRange(0, a.count - 40)];
     FCSetUserRules(a);
-    FCRecordRuleAddedDate(rule, [NSDate date]);   // v64：记录添加时间
+    FCRecordRuleAddedDate(rule, [NSDate date]);   // v65：记录添加时间
     FCLog(@"记录规则：%@", rule);
 }
 
@@ -1462,7 +1465,7 @@ static BOOL FCIsBuiltinAdKey(NSString *s) {
 // v11：内置规则总开关，误伤时可在菜单关闭（默认开）
 static NSString * const FCBuiltinOffKey = @"FCAdBlockBuiltinOff_v1";
 static BOOL FCBuiltinEnabled(void) {
-    // v64：拼多多等通用 App 默认关闭内置词表，避免误杀；丰巢/淘宝仍默认开启。
+    // v65：拼多多等通用 App 默认关闭内置词表，避免误杀；丰巢/淘宝仍默认开启。
     if ([[NSUserDefaults standardUserDefaults] objectForKey:FCBuiltinOffKey])
         return ![[NSUserDefaults standardUserDefaults] boolForKey:FCBuiltinOffKey];
     return FCPackForCurrentApp() != 0;
@@ -1470,9 +1473,34 @@ static BOOL FCBuiltinEnabled(void) {
 
 // v11：用户规则 + 内置运营广告规则 = 真正用于隐藏的有效规则表
 static NSArray<NSString *> *FCEffectiveRules(void) {
-    NSMutableArray *a = [NSMutableArray arrayWithArray:FCUserRules()];
+    NSMutableArray *a = [NSMutableArray array];
+    for (NSString *r in FCUserRules()) if (![r hasPrefix:@"@@"]) [a addObject:r];
     if (FCBuiltinEnabled()) [a addObjectsFromArray:FCBuiltinAdKeys()];
     return a;
+}
+
+// v65：uBlock 式 @@ 例外——按规则串/类名/指纹/文字匹配，命中即保留元素。
+static BOOL FCViewMatchesException(UIView *v, NSString *rule, NSArray<NSString *> *texts,
+                                   CGRect rect, NSString *cls) {
+    if (!rule || ![rule hasPrefix:@"@@"] || rule.length < 3 || !v) return NO;
+    NSString *body = [rule substringFromIndex:2];
+    if (!body.length) return NO;
+    if ([body hasPrefix:@"pos:"]) {
+        CGFloat sw = [UIScreen mainScreen].bounds.size.width;
+        CGFloat sh = [UIScreen mainScreen].bounds.size.height;
+        return FCRuleMatchesFingerprint(body, cls, rect, sw, sh);
+    }
+    if ([body hasPrefix:@"cls:"]) return FCRuleMatchesFingerprint(body, cls, rect, 1, 1);
+    if ([body hasPrefix:@"path:"]) return FCViewMatchesPathRule(v, body);
+    if ([body isEqualToString:cls]) return YES;
+    for (NSString *s in texts) if (FCRuleMatchesText(body, s)) return YES;
+    return NO;
+}
+
+static BOOL FCHasException(UIView *v, NSArray<NSString *> *texts, CGRect rect, NSString *cls) {
+    for (NSString *rule in FCUserRules())
+        if (FCViewMatchesException(v, rule, texts, rect, cls)) return YES;
+    return NO;
 }
 
 static BOOL FCTextsAreOperationAd(NSArray<NSString *> *texts) {
@@ -1559,7 +1587,7 @@ static NSString *FCPickRuleText(UIView *root) {
 
 static NSMapTable<UIViewController *, NSNumber *> *gFCAttempts = nil;
 
-// v64：自动关窗只允许「明确标注关闭/跳过」的控件，禁止按右上角坐标盲点。
+// v65：自动关窗只允许「明确标注关闭/跳过」的控件，禁止按右上角坐标盲点。
 // 促销弹窗右上角常是「进入会场 / 立即领取 / 去逛逛」等跳转按钮，
 // 按坐标替用户触发会让 App 进入其他页面；坐标兜底仅用于开屏场景。
 static UIControl *FCFindCloseControl(UIView *root, CGFloat screenW, BOOL allowGeometry) {
@@ -1695,7 +1723,7 @@ static NSArray<UIWindow *> *FCAllWindows(void) {
             if (![sc isKindOfClass:[UIWindowScene class]]) continue;
             for (UIWindow *w in ((UIWindowScene *)sc).windows) add(w);
         }
-    // v64：windowLevel 高的在前；同层级后加入的窗口在前（UIKit 的 windows 数组通常后 = 上）。
+    // v65：windowLevel 高的在前；同层级后加入的窗口在前（UIKit 的 windows 数组通常后 = 上）。
     [a sortUsingComparator:^NSComparisonResult(UIWindow *x, UIWindow *y) {
         if (x.windowLevel != y.windowLevel)
             return x.windowLevel > y.windowLevel ? NSOrderedAscending : NSOrderedDescending;
@@ -1812,7 +1840,7 @@ static NSHashTable *gFCBlockedRoots = nil;
 // v42：全局暂停开关——老大随时能「一键恢复原样」再点选广告。
 // 暂停期间：不压0、不拦模板、不隐藏；已拦的还原并清标记。刷新页面后广告原样出现。
 static BOOL gFCPaused = NO;
-// v64：预览期间的临时隐藏目标——只用于「按住看效果」，不参与自动扫描规则。
+// v65：预览期间的临时隐藏目标——只用于「按住看效果」，不参与自动扫描规则。
 static UIView *gFCPreviewTarget = nil;
 static BOOL gFCPreviewHidden = NO;
 static BOOL gFCPreviewActive = NO;
@@ -1828,7 +1856,7 @@ static BOOL FCBigBlockPassOn(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:FCBigBlockKey];
 }
 
-// v64：预览期间所有自动拦截暂停，避免扫描器把预览改隐藏的节点当成规则命中。
+// v65：预览期间所有自动拦截暂停，避免扫描器把预览改隐藏的节点当成规则命中。
 static BOOL FCAutoBlockSuspended(void) {
     return gFCPaused || gFCPickFreeze || gFCPreviewActive;
 }
@@ -1906,7 +1934,7 @@ static BOOL FCIsTopProtectedRect(CGRect r) {
     CGFloat sh = [UIScreen mainScreen].bounds.size.height;
     CGFloat sw = [UIScreen mainScreen].bounds.size.width;
     (void)sh;
-    // v64：用户明确要求取消导航区保护——顶部运营条（如拼小圈、搜索 banner）也允许点选。
+    // v65：用户明确要求取消导航区保护——顶部运营条（如拼小圈、搜索 banner）也允许点选。
     return r.size.width >= sw * 0.85 && r.size.height >= 1 && r.origin.y >= 0;
 }
 
@@ -1997,7 +2025,7 @@ static BOOL FCCloseCandidateView(UIView *v) {
     NSString *cls = NSStringFromClass([v class]);
     if ([cls rangeOfString:@"NavigationBar"].location != NSNotFound ||
         [cls rangeOfString:@"TabBar"].location != NSNotFound) return NO;
-    // v64：右上角任意 UIControl 也可能是促销入口，不能当作关闭按钮触发。
+    // v65：右上角任意 UIControl 也可能是促销入口，不能当作关闭按钮触发。
     // 无文案的图形关闭按钮走 FCTriggerOverlayClose 直接隐藏浮层。
     NSString *txt = @"";
     if ([v isKindOfClass:[UIButton class]]) txt = ((UIButton *)v).currentTitle ?: @"";
@@ -2025,7 +2053,7 @@ static void FCTriggerOverlayClose(UIView *closeView, UIView *overlay) {
         }
         cur = cur.superview;
     }
-    // v64：accessibilityActivate 可能被自定义控件映射成业务跳转，别再盲调；
+    // v65：accessibilityActivate 可能被自定义控件映射成业务跳转，别再盲调；
     // 已确认文案是关闭/跳过才触发 UIControl，其余一律直接隐藏浮层。
     // 手势关闭按钮：无法安全触发时直接隐藏浮层（暂停/点选时恢复）
     overlay.hidden = YES;
@@ -2318,7 +2346,7 @@ static void FCMarkRowZero(UIView *cell) {
     // v57：系统 hook 关闭时不登记，避免开关关闭后仍改行高；下次开启需重新点选。
     if (!FCSystemHookOn()) return;
     if (!cell) return;
-    // v64：只有「整行/整项」才允许归零行高；只压内部卡片/文字时保留正常行高，
+    // v65：只有「整行/整项」才允许归零行高；只压内部卡片/文字时保留正常行高，
     // 避免整屏商品流塌陷成空白。
     if (![cell isKindOfClass:[UITableViewCell class]] &&
         ![cell isKindOfClass:[UICollectionViewCell class]]) return;
@@ -2686,6 +2714,14 @@ static void FCForceZeroFrame(UIView *v) {
     if (v.alpha > 0.01) v.alpha = 0;
 }
 
+// v65：只维持 hidden 抑制，不再每 0.12s 反复写 frame/alpha 触发 DX KVO 与重排卡顿。
+static void FCMaintainZeroHidden(UIView *v) {
+    if (!v) return;
+    if (!v.hidden) {
+        @try { v.hidden = YES; } @catch (NSException *e) { }
+    }
+}
+
 // v32：还原一条压0记录到原始尺寸
 static void FCRestoreZeroRecord(FCFlattenRecord *rec) {
     UIView *v = rec.view;
@@ -2783,8 +2819,13 @@ static CGFloat FCWhiteSpaceEstimate(void) {
 // v32：每轮扫描开头重新施加所有压0压制——DX 引擎下一帧重设 frame 后由这里压回。
 // 这是压0模式能对抗「重绘复现」的核心：节点一直在树里，扫描器每轮都能找到它。
 static void FCReapplyAllZeroFrames(void) {
-    // v64：预览/暂停期间让被压节点显形，松手/退出后再统一压制。
+    // v65：预览/暂停期间让被压节点显形，松手/退出后再统一压制。
     BOOL suppressed = FCAutoBlockSuspended();
+    // v65：频繁写 frame/alpha 会触发 DX/UIKit 每轮重排并造成界面卡顿；
+    // 已压0的节点平时只维持 hidden，仅当宿主把 frame 改回非0（闪现）时才重压一次。
+    BOOL rezeroAll = NO;
+    static NSUInteger sFCHeavyTick = 0;
+    if ((++sFCHeavyTick % 8) == 1) rezeroAll = YES;
     // v44：大块免压开关打开后，把「已经压掉的」大块逐步还原。
     // 不做这一步，开关只对「新命中」生效，之前压的 155pt 大位照样留着白——等于没开。
     if (FCBigBlockPassOn()) {
@@ -2814,9 +2855,11 @@ static void FCReapplyAllZeroFrames(void) {
             CGRect f = rec.view.frame;
             if (suppressed) {
                 if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
-            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
+            } else if (rezeroAll && (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01)) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
+            } else if (!suppressed) {
+                FCMaintainZeroHidden(rec.view);
             }
         }
     }
@@ -2826,9 +2869,11 @@ static void FCReapplyAllZeroFrames(void) {
             CGRect f = rec.view.frame;
             if (suppressed) {
                 if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
-            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
+            } else if (rezeroAll && (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01)) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
+            } else if (!suppressed) {
+                FCMaintainZeroHidden(rec.view);
             }
         }
     }
@@ -2838,9 +2883,11 @@ static void FCReapplyAllZeroFrames(void) {
             CGRect f = rec.view.frame;
             if (suppressed) {
                 if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
-            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
+            } else if (rezeroAll && (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01)) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
+            } else if (!suppressed) {
+                FCMaintainZeroHidden(rec.view);
             }
         }
     }
@@ -2850,9 +2897,11 @@ static void FCReapplyAllZeroFrames(void) {
             CGRect f = rec.view.frame;
             if (suppressed) {
                 if (rec.view.hidden) { @try { rec.view.hidden = NO; } @catch (NSException *e) { } }
-            } else if (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01 || !rec.view.hidden) {
+            } else if (rezeroAll && (f.size.width > 0.5 || f.size.height > 0.5 || rec.view.alpha > 0.01)) {
                 FCForceZeroFrame(rec.view);
                 gFCZeroApplied++;
+            } else if (!suppressed) {
+                FCMaintainZeroHidden(rec.view);
             }
         }
     }
@@ -3023,6 +3072,11 @@ static void FCApplyNativeRules(void) {
                 continue;
             }
             NSArray *texts = FCTextsOf(v);
+            // v65：@@ 例外白名单——命中例外就保留元素（含祖先保护）。
+            if (FCHasException(v, texts, r, vcls)) {
+                for (UIView *sub in v.subviews) [q addObject:sub];
+                continue;
+            }
             BOOL hit = NO;
             NSString *hitRule = nil;
             BOOL builtinHit = NO;
@@ -3072,7 +3126,7 @@ static void FCApplyNativeRules(void) {
                     for (UIView *sub in v.subviews) [q addObject:sub];
                     continue;
                 }
-                // v64：顶部保护区已取消——顶部运营条/导航区一律按用户点选规则处理。
+                // v65：顶部保护区已取消——顶部运营条/导航区一律按用户点选规则处理。
                 (void)r;
                 // v11：内置关键词命中时加严格尺寸闸门——绝不让「包含 banner 的大卡片」整块消失
                 if (builtinHit && !classHardHit && (r.size.height > sh * 0.30 || r.size.width < 90 || texts.count > 16)) {
@@ -3109,12 +3163,12 @@ static void FCApplyNativeRules(void) {
                 // v50：集合项同样要升级——首页双列卡片（201x265 / 201x333）在
                 // AliIFCollectionView 里，只压内部子视图的话 item 尺寸不动，一样留白。
                 // 集合项阈值放到 40% 屏（真机 333pt/932=35.7%，30% 会漏掉）。
-                // v64：只有明确是整行/整项的规则（pos/cls/path）才升级整行；
+                // v65：只有明确是整行/整项的规则（pos/cls/path）才升级整行；
                 // 自动扫描按文字/内置词命中时只压命中的小卡片，避免商品流整行塌陷成白块。
                 BOOL rowRule = hitRule && ([hitRule hasPrefix:@"pos:"] ||
                                            [hitRule hasPrefix:@"cls:"] ||
                                            [hitRule hasPrefix:@"path:"]);
-                // v64：命中规则对应的点选区域必须与整行/整项相近，否则不升级整行。
+                // v65：命中规则对应的点选区域必须与整行/整项相近，否则不升级整行。
                 if (rowRule && !FCEnclosingRowIsOverreach(v, FCEnclosingRowItemCell(v))) {
                     UIView *rowItem = FCEnclosingRowItemCell(target);
                     if (rowItem) {
@@ -3236,7 +3290,7 @@ static void FCScanOnce(void) {
                 if (adScene) {
                     gFCEvidences++;
                     [gFCAttempts setObject:@(tried + 1) forKey:vc];
-                // v64：仅为真实开屏（跳过广告/倒计时）允许坐标兜底；
+                // v65：仅为真实开屏（跳过广告/倒计时）允许坐标兜底；
                 // 促销弹窗/普通运营页绝不允许按坐标点右上角，避免误触「进入会场」等跳转。
                 FCCloseAd(vc, w, splash || splashVC, splash || splashVC);
                     break;
@@ -3272,13 +3326,16 @@ static void FCScanOnce(void) {
 
 #pragma mark - 找触点下最底层 view / 原生容器
 
-// v64：返回该点最上层、最深的一个可见 view。必须按 subviews 逆序（前 → 后）递归并立即返回，
+// v65：返回该点最上层、最深的一个可见 view。必须按 subviews 逆序（前 → 后）递归并立即返回，
 // 旧实现用栈遍历后 found 会被后面的下层兄弟覆盖，重叠卡片容易点错。
 static UIView *FCDeepestVisibleViewAtPoint(UIView *root, UIWindow *window,
                                            CGPoint windowPoint, NSUInteger depth) {
     if (!root || depth > 80) return nil;
     if (root.hidden || root.alpha < 0.05) return nil;
     if (root.tag == 9527 || root.tag == 9528 || root.tag == 9529 || root.tag == 9530) return nil;
+    // v65：与 UIKit hitTest 一致——userInteractionEnabled=NO 的普通容器/广告层不参与点击，
+    // 否则会点中透明覆盖层，浮层窗口就「无法点选」。
+    if (!root.userInteractionEnabled && root != window) return nil;
     CGPoint lp = [root convertPoint:windowPoint fromView:window];
     if (!CGRectContainsPoint(root.bounds, lp)) return nil;
     for (UIView *sub in [root.subviews reverseObjectEnumerator]) {
@@ -3407,7 +3464,7 @@ static UIView *FCCardShellForHide(UIView *hit) {
     return hit;   // 默认：删命中自身。空壳父容器清理交给下方的 FCRemoveEmptyShellIfNeeded。
 }
 
-// v64：手动点选范围内是否含正常业务内容。
+// v65：手动点选范围内是否含正常业务内容。
 // 以点选红框为基准：面积比点选卡片大 40% 以上、或子视图文字明显更多，
 // 说明再往上是页面板块/整行容器，按它写规则会造成大面积误杀。
 static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem) {
@@ -3432,7 +3489,7 @@ static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem) {
 // 且子 view 有实际尺寸）；③遇 TabBar/NavigationBar/UIWindow/非空壳容器立即停，
 // 绝不猜到页面根容器。满足则压0（节点留树、每轮重压），下方内容自然补齐。
 static void FCRemoveEmptyShellIfNeeded(UIView *removedFrom, NSString *rule) {
-    // v64：用户手动点选生成的规则只作用在点选范围内，不再向上猜压空壳父容器。
+    // v65：用户手动点选生成的规则只作用在点选范围内，不再向上猜压空壳父容器。
     // 猜空壳是「点的很小、生效后拦掉一大块」的主要来源。
     if (rule && rule.length) return;
     UIView *p = removedFrom;
@@ -3887,7 +3944,7 @@ static void FCPickNativeApply(UIView *hit, CGPoint screenP, NSString *fallbackHi
         FCShowBadgeMsg([NSString stringWithFormat:@"是键盘容器(%@),请点广告内容区", hitCls]);
         return;
     }
-    // v64：手动点选只向上取一层「小卡片」容器，不再扩张到满宽板块/整行。
+    // v65：手动点选只向上取一层「小卡片」容器，不再扩张到满宽板块/整行。
     UIView *card = FCCardContainerFrom(hit, NO);
     // v45：点在表格行里 → 直接对整行操作。真机证据（v44 诊断 + 截图）：我的淘宝每个板块
     // 就是一个 MTDinamicXCell（0,501 430x142），只隐藏内层内容时行高 142pt 还占着 = 一片白，
@@ -3896,7 +3953,7 @@ static void FCPickNativeApply(UIView *hit, CGPoint screenP, NSString *fallbackHi
     {
         // v50：集合项也升级（首页双列卡片在 AliIFCollectionView 里），阈值 40% 屏
         UIView *rowItem = FCEnclosingRowItemCell(card);
-        // v64：只有点选范围本来就接近整行/整项时才允许升级；
+        // v65：只有点选范围本来就接近整行/整项时才允许升级；
         // 否则「点中一小块广告 → 整行商品/导航一起消失」就是大面积误杀。
         if (rowItem && !FCEnclosingRowIsOverreach(card, rowItem)) {
             CGRect rr = [rowItem convertRect:rowItem.bounds toView:nil];
@@ -4024,7 +4081,7 @@ static void FCPickNativeApply(UIView *hit, CGPoint screenP, NSString *fallbackHi
     FCShowBadgeMsg(msg);
 }
 
-// v64：点选先确认，避免误触直接隐藏/写规则。确认层挂在最高层浮标窗口内，
+// v65：点选先确认，避免误触直接隐藏/写规则。确认层挂在最高层浮标窗口内，
 // 不受宿主 VC 或高层广告窗口影响。
 static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
     if (!hit) { FCShowBadgeMsg(@"未命中元素"); return; }
@@ -4039,7 +4096,7 @@ static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
     UIView *previewCard = FCCardContainerFrom(hit, NO);
     if (!previewCard) previewCard = hit;
     CGRect pr = [previewCard convertRect:previewCard.bounds toView:nil];
-    // v64：导航区保护已取消——顶部运营条同样进入确认与预览流程。
+    // v65：导航区保护已取消——顶部运营条同样进入确认与预览流程。
     (void)pr;
     NSString *previewText = FCPickRuleText(previewCard);
     if (previewText.length > 36)
@@ -4419,7 +4476,7 @@ static void FCCloseRulePanelAndCommit(BOOL commit) {
         NSMutableArray *rules = [NSMutableArray array];
         NSMutableDictionary<NSString *, NSNumber *> *meta = [NSMutableDictionary dictionary];
         NSDate *now = [NSDate date];
-        // v64：按行顺序收集（而不是遍历所有 UITextField），这样保存后仍是面板显示的添加顺序，
+        // v65：按行顺序收集（而不是遍历所有 UITextField），这样保存后仍是面板显示的添加顺序，
         // 同时把每行的添加时间写回元数据。
         NSMutableArray<FCRuleRow *> *rows = [NSMutableArray array];
         NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:gFCRulePanel];
@@ -4504,7 +4561,7 @@ static void FCShowRulePanel(void) {
     title.textColor = [UIColor colorWithRed:0.1 green:0.1 blue:0.12 alpha:1];
     [card addSubview:title];
 
-    // v64：规则多了以后需要能滚动；每行增加添加时间，按添加时间从早到晚排列。
+    // v65：规则多了以后需要能滚动；每行增加添加时间，按添加时间从早到晚排列。
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 46, w, cardH - 46)];
     scroll.backgroundColor = [UIColor clearColor];
     scroll.showsVerticalScrollIndicator = YES;
@@ -5022,7 +5079,7 @@ static void FCAppendHeightOwnerDiag(void) {
 
 // 异步收集：原生视图树 + 每个 WKWebView 的 DOM 摘要，全部写进诊断文本框
 static void FCFillDiagnose(void) {
-    FCAppendDiagText(@"===== FC 页面诊断 v64 =====");
+    FCAppendDiagText(@"===== FC 页面诊断 v65 =====");
     FCAppendDiagText([NSString stringWithFormat:@"顶层VC: %@", NSStringFromClass([FCHostTopVC() class]) ?: @"-"]);
     NSArray<NSString *> *diagUserRules = FCUserRules();
     FCAppendDiagText([NSString stringWithFormat:@"用户规则 %lu 条 / 内置命中 %lu / 被挡节点 %lu（累计动作 %lu 轮）%@",
@@ -5284,12 +5341,19 @@ static CGRect FCDefaultBadgeFrame(void) {
 - (BOOL)canBecomeKeyWindow { return NO; }
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.picking) return YES;
+    // v65：点选模式也只接管浮标与确认层；整屏 pointInside=YES 会把普通 touch 吞掉，
+    // 导致浮层/弹窗里的元素点不到，尤其是高层广告窗口无法点选。
+    if (self.picking) {
+        for (UIView *sub in self.subviews)
+            if (!sub.hidden && sub.userInteractionEnabled &&
+                CGRectContainsPoint(sub.frame, point)) return YES;
+        return CGRectContainsPoint(gFCBadgeFrame, point);
+    }
     return CGRectContainsPoint(gFCBadgeFrame, point);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    // v64：必须让确认层的按钮等子视图先拿到触摸；旧实现直接 return self 会吞掉所有子控件。
+    // v65：必须让确认层的按钮等子视图先拿到触摸；旧实现直接 return self 会吞掉所有子控件。
     return [super hitTest:point withEvent:event];
 }
 
@@ -5391,7 +5455,7 @@ static CGRect FCDefaultBadgeFrame(void) {
 
 @end
 
-// v64：点选确认层。直接挂在最高层的 FCBadgeWindow 上，不依赖宿主 VC，
+// v65：点选确认层。直接挂在最高层的 FCBadgeWindow 上，不依赖宿主 VC，
 // 因此高层广告窗口/多 Scene 场景下也能稳定显示并接收按钮点击。
 static BOOL gFCPickConfirming = NO;
 
@@ -5531,8 +5595,9 @@ static void FCPickModeEnter(void) {
     if (!gFCBadgeWindow) return;
     if (!gFCBadgeWindow.picking) {
         gFCBadgeLevelBeforePick = gFCBadgeWindow.windowLevel;
-        // v64：点选期间高于普通 App/广告 SDK 窗口，确保能接到所有点击；退出时恢复。
-        gFCBadgeWindow.windowLevel = UIWindowLevelAlert + 10000000;
+        // v65：只略高于普通窗口，低层点选由 FCHitViewAtPoint 按 windowLevel 取真实最上层；
+        // 不再抢到 UIAlert/系统窗口之上，避免吞事件和卡顿。
+        gFCBadgeWindow.windowLevel = UIWindowLevelNormal + 2000;
     }
     // v42：进点选先把所有拦截还原、并冻结扫描——页面回到原始样子才点得到广告。
     // 旧行为下目标广告早被自己压成0，那一片是空白，点下去只能命中外层容器 → 「无法选择广告元素」。
@@ -5675,7 +5740,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv64%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv65%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5687,7 +5752,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv64 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv65 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5698,7 +5763,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v64"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v65"
                               message:@"选择操作" preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -6281,7 +6346,7 @@ static void FCInstallDeepHooks(void) {
 __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
-        FCLog(@"v64 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v65 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCSanitizeRulesOnce();   // v7：启动即清理历史危险 class 规则，救回被误伤的页面
@@ -6320,7 +6385,8 @@ static void FCAdBlockInit(void) {
             NSTimer *slow = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES
                               block:^(NSTimer *t){
                 FCScanOnce();
-                if (++slowTicks % 4 == 0) FCInjectWebViews(NO);
+                // v65：H5 注入从每秒 1 次降到每 3 秒 1 次，减少 evaluateJavaScript 主线程阻塞。
+                if (++slowTicks % 12 == 0) FCInjectWebViews(NO);
                 FCUpdateBadge();
             }];
             [[NSRunLoop mainRunLoop] addTimer:slow forMode:NSRunLoopCommonModes];

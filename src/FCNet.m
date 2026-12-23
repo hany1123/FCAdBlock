@@ -1,5 +1,5 @@
 //
-//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v64）
+//  FCNet.m —— 进程内网络取证 / 重写 / 拦截（v65）
 //  设计说明见 FCNet.h 顶部注释。
 //
 //  几条硬约束（都是真机上踩过的）：
@@ -319,7 +319,7 @@ static NSArray<NSDictionary *> *FCNetLoadRules(void) {
         NSArray *raw = [[NSUserDefaults standardUserDefaults] arrayForKey:kFCNetRulesKey];
         NSMutableArray *a = [NSMutableArray array];
         for (id o in raw) if ([o isKindOfClass:[NSDictionary class]]) [a addObject:o];
-        // v64：按 addedAt 升序（旧规则在前，同时间保持原顺序）。
+        // v65：按 addedAt 升序（旧规则在前，同时间保持原顺序）。
         NSArray *sorted = [a sortedArrayWithOptions:NSSortStable usingComparator:
             ^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
                 double tx = [x[@"addedAt"] isKindOfClass:[NSNumber class]] ? [x[@"addedAt"] doubleValue] : 0;
@@ -1270,7 +1270,7 @@ static NSString *FCNetShareHTML(void) {
            "th{background:#fafafa;position:sticky;top:44px}tr.r{cursor:pointer}tr.r:hover{background:#f0f7ff}.hot{color:#c22;font-weight:600}.m{color:#666}"
            "pre{white-space:pre-wrap;word-break:break-all;margin:0;font:11px/1.5 ui-monospace,monospace;background:#fafafa;padding:8px;border-radius:6px}"
            "#d{padding:10px 14px}#d pre{margin:6px 0 12px}</style></head><body>"
-           "<header><b>FCAdBlock v64 抓包</b><span id=app style=\"color:#9cf;font-size:11px\"></span>"
+           "<header><b>FCAdBlock v65 抓包</b><span id=app style=\"color:#9cf;font-size:11px\"></span>"
            "<input id=q placeholder=\"过滤 域名/路径/方法\"><button onclick=\"load()\">刷新</button>"
            "<button onclick=\"location.href='/export?token='+T\">下载JSONL</button><span id=s></span></header>"
            "<div id=d></div><table id=t><thead><tr><th>#</th><th>方法</th><th>地址</th><th>状态</th><th>大小</th><th>备注</th></tr></thead><tbody id=b></tbody></table>"
@@ -1345,7 +1345,7 @@ static void FCNetShareHandle(int fd) {
     // v61：无需 token 的连通性探测，用来区分“网络不通”和“token/页面问题”。
     if ([path isEqualToString:@"/ping"]) {
         NSDictionary *info = @{
-            @"ok": @YES, @"app": @"FCAdBlock", @"version": @"v64",
+            @"ok": @YES, @"app": @"FCAdBlock", @"version": @"v65",
             @"port": @(FCNetSharePort()),
             @"bundle": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
         };
@@ -1395,7 +1395,7 @@ static void FCNetShareHandle(int fd) {
         NSString *appName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleDisplayName"];
         if (!appName.length) appName = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleName"];
         NSDictionary *info = @{
-            @"app": @"FCAdBlock", @"version": @"v64",
+            @"app": @"FCAdBlock", @"version": @"v65",
             @"bundle": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
             @"appName": appName ?: @"",
             @"records": @(FCNetRecordCount()),
