@@ -905,8 +905,8 @@ static void FCSetUserRules(NSArray *rules) {
     for (NSString *s in rules) {
         NSString *v = FCJSSafe(s);
         if (v.length < 2) continue;
-        // v57：所有写入路径统一校验，规则面板保存也不能绕过危险/垃圾规则检查
-        if (FCIsUnsafeClassRule(v) || FCRuleIsJunk(v)) continue;
+        // v65：@@ 例外白名单允许从规则面板保存；其余写入路径保持危险/垃圾校验。
+        if (![v hasPrefix:@"@@"] && (FCIsUnsafeClassRule(v) || FCRuleIsJunk(v))) continue;
         if (![clean containsObject:v]) [clean addObject:v];
     }
     [[NSUserDefaults standardUserDefaults] setObject:clean forKey:FCUserRulesKey];
