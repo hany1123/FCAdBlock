@@ -1669,7 +1669,7 @@ static void FCCloseAd(UIViewController *vc, UIWindow *w, BOOL isSplash, BOOL all
 static NSArray<UIWindow *> *FCAllWindows(void) {
     NSMutableArray<UIWindow *> *a = [NSMutableArray array];
     NSMutableDictionary<NSValue *, NSNumber *> *order = [NSMutableDictionary dictionary];
-    NSUInteger idx = 0;
+    __block NSUInteger idx = 0;
     void (^add)(UIWindow *) = ^(UIWindow *w) {
         if (!w) return;
         if (@available(iOS 13.0, *)) {
