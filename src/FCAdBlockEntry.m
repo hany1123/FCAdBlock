@@ -575,6 +575,7 @@ static CGRect FCDefaultBadgeFrame(void);
 static void FCShowPickMark(CGRect screenRect, NSString *text);
 static void FCPickModeEnter(void);
 static void FCPickModeExit(void);
+static BOOL gFCPickConfirming = NO;
 static void FCShowDiagnose(void);   // v14：页面结构诊断面板
 static void FCAppendDiagText(NSString *s);
 static UIView *FCCardShellForHide(UIView *hit);   // v25：隐藏时找整块卡片外壳
@@ -5453,8 +5454,6 @@ static CGRect FCDefaultBadgeFrame(void) {
 
 // v66：点选确认层。直接挂在最高层的 FCBadgeWindow 上，不依赖宿主 VC，
 // 因此高层广告窗口/多 Scene 场景下也能稳定显示并接收按钮点击。
-static BOOL gFCPickConfirming = NO;
-
 static void FCPickConfirmFinish(BOOL confirmed) {
     if (!gFCPickConfirming || !gFCBadgeWindow) return;
     gFCPickConfirming = NO;
