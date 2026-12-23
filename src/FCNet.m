@@ -1450,8 +1450,8 @@ static void FCNetShareApplyKeepAwake(BOOL on) {
             }
         }
     };
-    if ([NSThread isMainThread]) work();
-    else dispatch_async(dispatch_get_main_queue(), work);
+    // 始终异步到主线程：构造函数期可能还没有 UIApplication，不能在这里提前碰 UIKit。
+    dispatch_async(dispatch_get_main_queue(), work);
 }
 #else
 static void FCNetShareApplyKeepAwake(BOOL on) { (void)on; }
@@ -1487,6 +1487,11 @@ static BOOL FCNetShareStart(void) {
             gShareLastError = nil;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ FCNetShareLoop(); });
             FCNetShareApplyKeepAwake(YES);
+            // 构造函数期可能早于 UIApplication 就绪，2 秒后再补一次（幂等）。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (FCNetShareRunning()) FCNetShareApplyKeepAwake(YES);
+            });
             return YES;
         }
         NSString *reason = [NSString stringWithUTF8String:strerror(lastErrno)];
