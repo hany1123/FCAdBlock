@@ -561,6 +561,7 @@ static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint); 
 static void FCPickNativeApply(UIView *hit, CGPoint screenP, NSString *fallbackHint);
 static void FCPickConfirmShow(NSString *title, NSString *detail,
                               UIView *previewTarget, void (^onConfirm)(void));
+static void FCPickConfirmFinish(BOOL confirmed);
 static void FCPickConfirmDismiss(void);
 static void FCPreviewSetTarget(UIView *target, BOOL hidden);
 static void FCPreviewClear(void);
@@ -1811,6 +1812,7 @@ static BOOL gFCPaused = NO;
 static UIView *gFCPreviewTarget = nil;
 static BOOL gFCPreviewHidden = NO;
 static BOOL gFCPreviewActive = NO;
+static BOOL gFCPickFreeze = NO;   // v42：点选冻结（移到这里，供 FCAutoBlockSuspended 使用）
 // v43：大块免压——高度超过阈值（120pt）的运营位不压0。
 // 存在意义：压0 只让内容消失、不减坑位高度，压一块 155pt 的运营位就等于留 155pt 白。
 // 小广告（商品流推广卡 60~100pt）压了几乎不留白，大块（四宫格/活动卡）压了就一大片空。
@@ -1979,8 +1981,6 @@ static BOOL FCShouldSkipBigBlock(CGRect screenRect) {
 static NSHashTable *gFCPickHidden = nil;
 // v42：点选冻结——进点选先把自己所有的拦截临时还原，页面回到原始状态。
 // 不冻结的话「想选的广告早被自己压成0了」，那一片是空白，怎么点都只能点到外层容器。
-static BOOL gFCPickFreeze = NO;
-
 // ===== v60：全屏开屏 / 促销弹窗自动关闭（不限 App）=====
 // 真机反馈：拼多多「冬至优惠券会场 / 开心进入」弹窗、丰巢闲鱼开屏都没拦住。
 // 做法：只在右上角区域 hitTest 找「关闭/跳过/×/close」或小按钮，再确认它属于一个
@@ -5219,8 +5219,6 @@ static void FCShowDiagnose(void) {
 - (void)fcPreviewDown;
 - (void)fcPreviewUp;
 @end
-
-static void FCPickConfirmFinish(BOOL confirmed);
 
 static UIView *gFCBadgeBar = nil;
 static UILabel *gFCBadgeLabel = nil;
