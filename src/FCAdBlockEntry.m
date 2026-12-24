@@ -5727,12 +5727,26 @@ static void FCPickModeExit(void) {
         gFCBadgeWindow.windowLevel = gFCBadgeLevelBeforePick;
     }
     gFCBadgeWindow.picking = NO;
-    // v42：解冻——下一轮扫描按最新的用户规则重新拦截（新存的 tpl:/cls: 规则立即生效）。
+    // v74：先按最新规则立即压制一轮，再解冻；避免把刚点选隐藏的卡片先显形再闪一下。
+    FCApplyNativeRules();
     gFCPickFreeze = NO;
-    // v42：把点选当场隐藏的卡片恢复显示，让扫描重新按规则接管；
-    // 否则规则清掉后这些 view 永远 hidden，页面缺一块且无从恢复。
+    // v74：仅在「规则未命中」时才恢复点选当场隐藏的卡片，防止已确认广告复现。
     if (gFCPickHidden) {
-        for (UIView *v in [gFCPickHidden allObjects]) { @try { v.hidden = NO; } @catch (NSException *e) { } }
+        NSArray<NSString *> *rules = FCEffectiveRules();
+        for (UIView *v in [gFCPickHidden allObjects]) {
+            BOOL stillHit = NO;
+            for (NSString *rule in rules) {
+                if (![rule hasPrefix:@"@@"] && [rule hasPrefix:@"pos:"] &&
+                    FCRuleMatchesFingerprint(rule, NSStringFromClass([v class]),
+                        [v convertRect:v.bounds toView:nil],
+                        [UIScreen mainScreen].bounds.size.width,
+                        [UIScreen mainScreen].bounds.size.height)) {
+                    stillHit = YES;
+                    break;
+                }
+            }
+            if (!stillHit) { @try { v.hidden = NO; } @catch (NSException *e) { } }
+        }
         [gFCPickHidden removeAllObjects];
     }
     // 清掉可能残留的标记
