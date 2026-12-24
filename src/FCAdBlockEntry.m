@@ -612,7 +612,7 @@ static void FCShowDiagnose(void);   // v14：页面结构诊断面板
 static void FCAppendDiagText(NSString *s);
 static UIView *FCCardShellForHide(UIView *hit);   // v25：隐藏时找整块卡片外壳
 static UIView *FCCardContainerFrom(UIView *hit, BOOL allowWideMatch);  // v71：最小完整广告窗口/卡片查找
-static UIView *FCPickWindowAtPoint(CGPoint screenP);                  // v71：按 iOS 窗口层级找最上层业务窗口
+static UIWindow *FCPickWindowAtPoint(CGPoint screenP);                // v71：按 iOS 窗口层级找最上层业务窗口
 static UIView *FCHitViewInWindow(UIWindow *w, CGPoint screenP);       // v71：UIKit hitTest 同序的逆序命中
 static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem);  // v71：防点选扩张误杀
 static NSString *FCShortClassName(NSString *c);  // v71：前置声明，供危险 path: 规则判定使用
@@ -3468,7 +3468,7 @@ static UIView *FCHitViewInWindow(UIWindow *w, CGPoint screenP) {
     return nil;
 }
 
-static UIView *FCPickWindowAtPoint(CGPoint screenP) {
+static UIWindow *FCPickWindowAtPoint(CGPoint screenP) {
     for (UIWindow *w in FCAllWindows()) {
         if (!FCWindowIsPickable(w)) continue;
         CGPoint wp = [w convertPoint:screenP fromWindow:nil];
@@ -5734,7 +5734,6 @@ static void FCShowPickMark(CGRect screenRect, NSString *text) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [mark removeFromSuperview];
-        [tip removeFromSuperview];
     });
 }
 
