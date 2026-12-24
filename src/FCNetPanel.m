@@ -636,10 +636,20 @@ static NSString *FCNetDetailText(FCNetRecord *r) {
         [self fcPresent:ac];
         return;
     }
-    // v57：过滤已存在规则，提示与 toast 都显示真实新增数量
+    // v77：判重口径与 FCNetAddRule 一致（忽略 addedAt），避免提示数量虚高/重复点击不报「已处理」
     NSArray<NSDictionary *> *existing = FCNetRules();
     NSMutableArray<NSDictionary *> *toAdd = [NSMutableArray array];
-    for (NSDictionary *r in rules) if (![existing containsObject:r]) [toAdd addObject:r];
+    NSMutableArray<NSDictionary *> *existingPlain = [NSMutableArray array];
+    for (NSDictionary *e in existing) {
+        NSMutableDictionary *m = [e mutableCopy];
+        [m removeObjectForKey:@"addedAt"];
+        [existingPlain addObject:m];
+    }
+    for (NSDictionary *r in rules) {
+        NSMutableDictionary *m = [r mutableCopy];
+        [m removeObjectForKey:@"addedAt"];
+        if (![existingPlain containsObject:m]) [toAdd addObject:r];
+    }
     if (!toAdd.count) {
         UIAlertController *ac = [UIAlertController
             alertControllerWithTitle:@"这些规则已经处理过"

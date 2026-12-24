@@ -170,7 +170,9 @@ static NSArray<NSString *> *FCWordsOfKey(NSString *key) {
     NSMutableString *cur = [NSMutableString string];
     for (NSUInteger i = 0; i < key.length; i++) {
         unichar c = [key characterAtIndex:i];
-        if (c == '_' || c == '-' || c == '.' || c == '/' || c == ':') {
+        // v77：URL query 的 ?&= 也要切词，否则 ad_type=1&promo=banner 会粘成一个词漏判
+        if (c == '_' || c == '-' || c == '.' || c == '/' || c == ':' ||
+            c == '?' || c == '&' || c == '=' || c == ';' || c == '+') {
             if (cur.length) [out addObject:cur.lowercaseString];
             [cur setString:@""];
             continue;

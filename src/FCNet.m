@@ -1497,6 +1497,13 @@ static void FCNetShareApplyKeepAwake(BOOL on) { (void)on; }
 static BOOL FCNetShareStart(void) {
     @synchronized (FCShareLock()) {
         if (gShareRunning) return YES;
+        // v77：只绑定真实 Wi-Fi/热点局域网地址，不监听 VPN/蜂窝等全部网卡（INADDR_ANY）
+        NSArray<NSString *> *lanIPs = FCNetLocalIPs();
+        if (!lanIPs.count) {
+            gShareLastError = @"无可用 Wi-Fi/热点地址，共享未启动";
+            return NO;
+        }
+        NSString *bindIP = lanIPs.firstObject;
         int lastErrno = EADDRINUSE;
         for (uint16_t i = 0; i < kFCNetSharePortCount; i++) {
             uint16_t port = (uint16_t)(kFCNetSharePort + i);
@@ -1511,7 +1518,11 @@ static BOOL FCNetShareStart(void) {
             memset(&addr, 0, sizeof(addr));
             addr.sin_family = AF_INET;
             addr.sin_port = htons(port);
-            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            if (inet_pton(AF_INET, bindIP.UTF8String, &addr.sin_addr) != 1) {
+                lastErrno = EINVAL;
+                close(fd);
+                break;
+            }
             if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0) {
                 lastErrno = errno;
                 close(fd);
@@ -1594,6 +1605,8 @@ void FCNetRegisterEarly(void) {
 }
 
 void FCNetBootstrap(void) {
+    // v77：复用早期注册入口，消除无调用点的死接口；幂等，不重复注册协议
+    FCNetRegisterEarly();
     BOOL on = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetEnabledKey];
     BOOL listen = [[NSUserDefaults standardUserDefaults] boolForKey:kFCNetListenKey];
     @synchronized (FCNetLock()) {
@@ -1602,12 +1615,8 @@ void FCNetBootstrap(void) {
     }
 
     // v53：注册与装 hook 都**无条件**做。
-    // v52 在这里 `if (!gNetOn) return;`，结果「先启动 App、再进面板点开采集」时
-    // hook 一次都没装过，Deep 档也只能靠 NSURLProtocol，走 delegate 的请求全看不到。
-    // 注册/装 hook 本身没有副作用（真正的门在 canInitWithRequest: 与 gNetOn 判断里），
-    // 所以启动时装好，之后开开关就是立即生效。
+    // v77：调用点也已改为无条件，保证只加网络规则不开采集时规则同样生效。
     Class proto = NSClassFromString(@"FCNetProtocol");
-    if (proto) [NSURLProtocol registerClass:proto];
     NSLog(@"[FCAdBlock] 网络模块 Bootstrap：采集=%@ 模式=%@ 协议注册=%@",
           on ? @"开" : @"关",
           listen ? @"安全(不接管)" : @"接管(采集全量)",

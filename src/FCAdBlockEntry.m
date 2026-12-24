@@ -1,5 +1,13 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v76（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v77（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//
+//  v77 相对 v76（源码功能缺陷审核全部修复）
+//    1. FCSanitizeUserRules 不再整类删除 tpl:/path:/cls: 正式规则，只按危险类名/短词精确自愈。
+//    2. H5 注入新增 W.__fcadExceptions 与 exempt()，@@ 例外与原生同语义；__fcadVer 57→77。
+//    3. FCAddUserRule 返回 BOOL；H5 点选一次只写一条最优规则并按实际结果提示。
+//    4. 构造函数主队列无条件 FCNetBootstrap()（内部复用 FCNetRegisterEarly），保证只加网络规则也生效。
+//    5. FCPickConfirmFinish 补 FCPreviewClear；FCEnsureBadgeWindow 优先前台 Scene；
+//       Deep 源头拦截验签排除 @? / # 返回类型。
 //
 //  v76 相对 v75（老大实测「一键恢复后搜索框出来了，但下面拦截位置仍有白框」）
 //    1. FCZeroDXHeightSpec 置0前安全保存 originalHeightSpec，恢复时写回并触发布局，
@@ -685,10 +693,11 @@ static NSString *FCTemplateNameOfView(UIView *v);              // v50：pos 规�
 #pragma mark - H5 脚本模板
 
 static NSString * const FCJSAdCardsTemplate =
-@"(function(){var W=window;W.__fcadUserRules=%@;W.__fcadBuiltin=%@;"
+@"(function(){var W=window;W.__fcadUserRules=%@;W.__fcadBuiltin=%@;W.__fcadExceptions=%@;"
 // v13：版本号——规则/词表热更新时必须重建 sweep（闭包里的 K 是旧词表，幂等 return 会让它永不更新）
-"if(W.__fcadLoaded&&W.__fcadVer===57){if(W.__fcadSweep){W.__fcadSweep();}return;}"
-"W.__fcadLoaded=1;W.__fcadVer=57;W.__fcadHits=0;W.__fcadHidden=W.__fcadHidden||[];"
+// v77：57→77，确保已加载旧注入脚本的页面重装例外白名单逻辑
+"if(W.__fcadLoaded&&W.__fcadVer===77){if(W.__fcadSweep){W.__fcadSweep();}return;}"
+"W.__fcadLoaded=1;W.__fcadVer=77;W.__fcadHits=0;W.__fcadHidden=W.__fcadHidden||[];"
 "var K=W.__fcadBuiltin||[];"
 "function keys(e){var a=[];function add(s){if(s&&(''+s).length>=2&&a.indexOf(''+s)<0)a.push(''+s);}"
 "add((e.innerText||e.textContent||'').trim());"
@@ -703,10 +712,23 @@ static NSString * const FCJSAdCardsTemplate =
 "var bm=bg.match(/url\\(['\"]?([^'\")]+)/i);"
 "if(bm){var bn=bm[1].split('/').pop().split('?')[0];if(bn&&bn.length>=4)add('img:'+bn);}}"
 "return a;}"
+// v77：uBlock 式 @@ 例外——原生与 H5 同语义，命中例外即保留元素，优先于内置词表与正向规则
+"function exempt(e,t,ks){var E=W.__fcadExceptions||[];for(var i=0;i<E.length;i++){var a=E[i];if(!a)continue;"
+"if(a.charAt(0)==='#'){if(e.id&&e.id===a.slice(1))return true;continue;}"
+"if(a.charAt(0)==='.'){if(e.className&&(''+e.className).split(/\\s+/).indexOf(a.slice(1))>=0)return true;continue;}"
+"if(a.indexOf('img:')===0){var s=(e.getAttribute('src')||'')+' '+(e.getAttribute('data-src')||'');"
+"if(s.indexOf(a.slice(4))>=0)return true;continue;}"
+"if(a.indexOf('sel:')===0){var q=a.slice(4);try{if(e.matches&&e.matches(q))return true;"
+"if(e.querySelector&&e.querySelector(q))return true;}catch(ex){}continue;}"
+"if(a.indexOf('pos:')===0)continue;"
+"if(t&&t.indexOf(a)>=0)return true;"
+"for(var j=0;j<ks.length;j++){if(ks[j].indexOf(a)>=0)return true;}}"
+"return false;}"
 "function hit(e){"
 "if(!e||e.nodeType!==1)return false;"
 "var t=(e.innerText||e.textContent||'').trim();if(t.length>160)return false;"
-"var A=K.concat(W.__fcadUserRules||[]);var ks=keys(e);"
+"var ks=keys(e);if(exempt(e,t,ks))return false;"
+"var A=K.concat(W.__fcadUserRules||[]);"
 "for(var i=0;i<A.length;i++){var a=A[i];if(!a)continue;"
 "if(a.charAt(0)==='#'){if(e.id&&e.id===a.slice(1))return true;continue;}"
 "if(a.charAt(0)==='.'){if(e.className&&(''+e.className).split(/\\s+/).indexOf(a.slice(1))>=0)return true;continue;}"
@@ -950,16 +972,17 @@ static void FCSanitizeUserRules(void) {
                 if (h > 0.45 || y + h > 1.05) bad = YES;
             }
         }
+        // v77：tpl:/path:/cls: 是规则系统的正式能力（写入口、匹配层、面板、README 均支持），
+        // 自愈不得整类清除；只按 FCIsUnsafeClassRule 精确剔除通用控件类名，避免误删业务指纹。
         if (!bad && ![r hasPrefix:@"@@"] &&
-            (FCIsUnsafeClassRule(r) || FCRuleIsRestricted(r) ||
-             [r hasPrefix:@"tpl:"] || [r hasPrefix:@"path:"] || [r hasPrefix:@"cls:"])) bad = YES;
+            (FCIsUnsafeClassRule(r) || FCRuleIsRestricted(r))) bad = YES;
         if (bad) { dropped++; continue; }
         if ([keep containsObject:r]) { dropped++; continue; }
         [keep addObject:r];
     }
     if (dropped) {
         FCSetUserRules(keep);
-        FCLog(@"规则自愈：清掉 %lu 条「过宽/过大/模板/结构/通用类/短词/重复」的规则，剩 %lu 条",
+        FCLog(@"规则自愈：清掉 %lu 条「过大/通用类/短词/重复」的规则，剩 %lu 条",
               (unsigned long)dropped, (unsigned long)keep.count);
     }
 }
@@ -1061,15 +1084,16 @@ static BOOL FCRuleIsJunk(NSString *rule) {
     return [junkWords containsObject:rule];
 }
 
-static void FCAddUserRule(NSString *raw) {
+// v77：返回是否真正写入，供点选确认层按实际结果提示（避免拒绝/重复时误报已记住）
+static BOOL FCAddUserRule(NSString *raw) {
     NSString *rule = FCJSSafe(raw);
-    if (rule.length < 2) return;
+    if (rule.length < 2) return NO;
     // v73：@@ 例外白名单（uBlock 模型）——不按危险/垃圾规则过滤，原样保存。
     if (![rule hasPrefix:@"@@"]) {
-        if (FCIsUnsafeClassRule(rule)) { FCLog(@"拒绝危险 class 规则：%@", rule); return; }   // v7
-        if (FCRuleIsRestricted(rule)) { FCLog(@"拒绝短中文规则：%@", rule); return; }         // v73
+        if (FCIsUnsafeClassRule(rule)) { FCLog(@"拒绝危险 class 规则：%@", rule); return NO; }   // v7
+        if (FCRuleIsRestricted(rule)) { FCLog(@"拒绝短中文规则：%@", rule); return NO; }         // v73
         // v43：入口拦垃圾规则（误点产生的复合串/状态词），避免越点越乱
-        if (FCRuleIsJunk(rule)) { FCLog(@"拒绝垃圾规则（误点产物）：%@", rule); return; }
+        if (FCRuleIsJunk(rule)) { FCLog(@"拒绝垃圾规则（误点产物）：%@", rule); return NO; }
     }
     NSMutableArray *a = [NSMutableArray arrayWithArray:FCUserRules()];
     BOOL isFingerprint = [rule hasPrefix:@"@@"] || [rule hasPrefix:@"sel:"] || [rule hasPrefix:@"cls:"] ||
@@ -1079,28 +1103,40 @@ static void FCAddUserRule(NSString *raw) {
                          [rule hasPrefix:@"#"] || [rule hasPrefix:@"."];
     for (NSString *exist in a) {
         // v13：指纹类规则（不同位置/选择器只是数字或路径不同）必须精确去重，包含判断会误杀
-        if (isFingerprint) { if ([exist isEqualToString:rule]) return; }
+        if (isFingerprint) { if ([exist isEqualToString:rule]) return NO; }
         else if ([exist rangeOfString:rule].location != NSNotFound ||
-                 [rule rangeOfString:exist].location != NSNotFound) return;
+                 [rule rangeOfString:exist].location != NSNotFound) return NO;
     }
     [a addObject:rule];
     if (a.count > 12) [a removeObjectsInRange:NSMakeRange(0, a.count - 12)];
     FCSetUserRules(a);
     FCRecordRuleAddedDate(rule, [NSDate date]);   // v73：记录添加时间
     FCLog(@"记录规则：%@", rule);
+    return YES;
 }
 
 static NSString *FCBuildInjectionJS(void) {
     NSMutableString *rjs = [NSMutableString stringWithString:@"["];
-    for (NSString *s in FCUserRules()) [rjs appendFormat:@"'%@',", FCJSSafe(s)];
+    NSMutableString *ejs = [NSMutableString stringWithString:@"["];
+    // v77：@@ 例外不得进入正向规则表，单独注入 W.__fcadExceptions
+    for (NSString *s in FCUserRules()) {
+        NSString *safe = FCJSSafe(s);
+        if ([safe hasPrefix:@"@@"]) {
+            NSString *body = [safe substringFromIndex:2];
+            if (body.length >= 2) [ejs appendFormat:@"'%@',", body];
+        } else {
+            [rjs appendFormat:@"'%@',", safe];
+        }
+    }
     [rjs appendString:@"]"];
+    [ejs appendString:@"]"];
     // v57：内置词表按 App 隔离——只有对应规则包才注入，其它 App 传空数组
     NSMutableString *bjs = [NSMutableString stringWithString:@"["];
     if (FCBuiltinEnabled()) {
         for (NSString *s in FCBuiltinAdKeys()) [bjs appendFormat:@"'%@',", FCJSSafe(s)];
     }
     [bjs appendString:@"]"];
-    return [NSString stringWithFormat:FCJSAdCardsTemplate, rjs, bjs];
+    return [NSString stringWithFormat:FCJSAdCardsTemplate, rjs, bjs, ejs];
 }
 
 #pragma mark - 运行计数
@@ -4475,11 +4511,23 @@ static void FCPickAtPoint(CGPoint screenP) {
                                     nameCopy,
                                     [rulesCopy componentsJoinedByString:@"\n"]];
                                 FCPickConfirmShow(@"确认隐藏？", detail, nil, ^{
-                                    NSUInteger added = 0;
-                                    for (NSString *rule in rulesCopy) {
-                                        FCAddUserRule(rule);
-                                        added++;
+                                    // v77：一次点选只写一条最具辨识度的规则，避免多个宽泛 #id/.class/img:
+                                    // 同时入库造成误伤与 12 条上限静默淘汰旧规则。
+                                    NSString *best = nil;
+                                    NSArray<NSString *> *prio = @[@"sel:", @"img:", @"#", @"."];
+                                    for (NSString *p in prio) {
+                                        for (NSString *cand in rulesCopy) {
+                                            if ([cand hasPrefix:p] && cand.length >= 5) { best = cand; break; }
+                                        }
+                                        if (best) break;
                                     }
+                                    if (!best) {
+                                        for (NSString *cand in rulesCopy) {
+                                            if (cand.length >= 3 && ![cand hasPrefix:@"sel:"] &&
+                                                ![cand hasPrefix:@"img:"] && cand.length <= 40) { best = cand; break; }
+                                        }
+                                    }
+                                    BOOL added = best ? FCAddUserRule(best) : NO;
                                     FCInjectWebViews(NO);
                                     FCShowBadgeMsg(added ? @"网页·已隐藏并记住" : @"网页·未写入规则");
                                 });
@@ -5732,6 +5780,7 @@ static CGRect FCDefaultBadgeFrame(void) {
 static void FCPickConfirmFinish(BOOL confirmed) {
     if (!gFCPickConfirming || !gFCBadgeWindow) return;
     gFCPickConfirming = NO;
+    FCPreviewClear();   // v77：任何结束路径都恢复预览目标，防止残留 hidden=YES
     for (UIView *v in [gFCBadgeWindow.subviews copy])
         if (v.tag == 9530) [v removeFromSuperview];
     void (^blk)(void) = gFCBadgeWindow.pickConfirmBlock;
@@ -5961,11 +6010,15 @@ static void FCEnsureBadgeWindow(void) {
     gFCBadgeWindow.windowLevel = UIWindowLevelAlert - 1;
     gFCBadgeWindow.backgroundColor = [UIColor clearColor];
     if (@available(iOS 13.0, *)) {
+        UIWindowScene *fallback = nil;
         for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-            if ([sc isKindOfClass:[UIWindowScene class]]) {
-                gFCBadgeWindow.windowScene = (UIWindowScene *)sc; break;
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            if (sc.activationState == UISceneActivationStateForegroundActive) {
+                fallback = (UIWindowScene *)sc; break;
             }
+            if (!fallback) fallback = (UIWindowScene *)sc;
         }
+        gFCBadgeWindow.windowScene = fallback;   // v77：优先绑定前台 Scene，兼顾多 Scene/分屏
     }
     gFCBadgeFrame = FCDefaultBadgeFrame();
     gFCBadgeNormalFrame = gFCBadgeFrame;
@@ -6008,7 +6061,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv76%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv77%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -6020,7 +6073,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv76 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv77 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -6031,7 +6084,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v76"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v77"
                               message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -6192,9 +6245,11 @@ static void FCSwizzleOwnMethods(NSString *clsName, NSArray<NSString *> *sels) {
                 FCLog(@"源头拦截跳过 -[%@ %@]：参数签名不匹配", clsName, selName);
                 break;
             }
-            char ret = [sig methodReturnType][0];
-            if (ret != 'v' && ret != '@') {
-                FCLog(@"源头拦截跳过 -[%@ %@]：返回类型 %c 不安全", clsName, selName, ret);
+            const char *retEnc = [sig methodReturnType];
+            char ret = retEnc[0];
+            // v77：只放行 void 与普通对象(@)，排除 @? (Block) / # (Class) 等不安全编码
+            if (ret != 'v' && !(ret == '@' && retEnc[1] == '\0')) {
+                FCLog(@"源头拦截跳过 -[%@ %@]：返回类型 %s 不安全", clsName, selName, retEnc);
                 break;
             }
             IMP orig = method_getImplementation(m);
@@ -6631,13 +6686,15 @@ __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
         // v73：构造期不做任何 hook / 协议注册 / 网络监听，降低启动风控误判。
-        FCLog(@"v76 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v77 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCEnableSystemHookIfNeeded();
-        FCSanitizeRulesOnce();   // v73：启动即清掉历史宽泛/短词/模板规则，自愈救回被误伤的页面
+        FCSanitizeRulesOnce();   // v77：启动即清掉历史过大/通用类/短词规则，保留正式 tpl:/path:/cls: 指纹
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (FCNetEnabled() || FCNetShareEnabled()) FCNetBootstrap();
+            // v77：无条件 Bootstrap——协议注册/装 hook 本身无副作用，真正的门在 gNetOn 与规则表；
+            // 否则「只加网络拦截规则、不开采集」时 NSURLProtocol 未注册，规则不生效。
+            FCNetBootstrap();
             FCEnsureBadgeWindow();
             // v16：加载后自动吸附右边缘收成小白条，不遮挡页面（点小白条仍可展开操作）
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
