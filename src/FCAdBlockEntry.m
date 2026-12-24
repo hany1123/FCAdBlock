@@ -4256,7 +4256,7 @@ static void FCPickAtPoint(CGPoint screenP) {
                                 FCShowPickMark(rectCopy, nameCopy);
                                 NSString *detail = [NSString stringWithFormat:
                                     @"网页元素：%@\n%@",
-                                    nameCopy, (unsigned long)rulesCopy.count,
+                                    nameCopy,
                                     [rulesCopy componentsJoinedByString:@"\n"]];
                                 FCPickConfirmShow(@"确认隐藏？", detail, nil, ^{
                                     NSUInteger added = 0;
