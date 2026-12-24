@@ -1,12 +1,15 @@
 //
 //  FCAdBlockEntry.m —— 通用去广告插件 v74（任意 App 通用 + 进程内网络抓包/重写/拦截）
 //
-//  v74 相对 v73（老大实测「点选时搜索条正常，退出点选后搜索条消失」）
+//  v74 相对 v73（老大实测「点选时搜索条正常，退出点选后搜索条消失；
+//  已点选窗口在点选模式中复现，且部分点选窗口无法隐藏」）
 //    1. 恢复搜索框内容保护：FCRectContainsSearchField 从「任意相交」收紧为「候选矩形包含
 //       输入控件中心」，避免误保护相邻运营位；FCRefreshSearchRects 同时收集搜索条容器外框。
 //    2. 点选入口拒绝覆盖搜索框的卡片，防止把搜索条存成规则。
 //    3. 放宽 FCSanitizeUserRules 对满宽 pos: 的误删，只清超过 45% 屏高的大块，
 //       保留淘宝满宽运营位（如 430x142）这类可正常点选的 pos: 规则。
+//    4. 大块免压只放行自动内置命中，放行用户点选过的规则；点选模式只还原自动拦截，
+//       不还原用户已确认隐藏的卡片，避免已点选广告复现/退出点选后又闪一下。
 //
 //  v73 相对 v72（第二轮代码审查）
 //    1. 大块免压：去掉进程级 sFCBigBlockRestored，改为每轮统一「还原 + 移除」所有大块记录；
@@ -2111,14 +2114,25 @@ static BOOL FCRowZeroCapable(UIView *v) {
 
 // v43：判断某个屏幕矩形是否该被「大块免压」跳过
 // v45：多一个 target 参数——能归零的表格行不跳过（见 FCRowZeroCapable）。
-static BOOL FCShouldSkipBigBlockFor(CGRect screenRect, UIView *target) {
+static BOOL FCIsUserSelectedRule(NSString *rule) {
+    if (!rule.length || [rule hasPrefix:@"@@"]) return NO;
+    for (NSString *r in FCUserRules()) {
+        if ([r isEqualToString:rule]) return YES;
+    }
+    return NO;
+}
+
+static BOOL FCShouldSkipBigBlockFor(CGRect screenRect, UIView *target, NSString *rule) {
     if (!FCBigBlockPassOn()) return NO;
+    // v74：大块免压是为了避免「自动词表」误压正常大板块；用户亲手写下的点选规则必须生效，
+    // 否则点选了红框窗口也压不下去（淘宝双列 201x265、满宽 430x142 都超过 120pt）。
+    if (FCIsUserSelectedRule(rule)) return NO;
     if (screenRect.size.height <= kFCBigBlockH) return NO;
     if (FCRowZeroCapable(target)) return NO;
     return YES;
 }
 static BOOL FCShouldSkipBigBlock(CGRect screenRect) {
-    return FCShouldSkipBigBlockFor(screenRect, nil);
+    return FCShouldSkipBigBlockFor(screenRect, nil, nil);
 }
 // v42：点选当场 hidden=YES 的卡片。点选时扫描是冻结的，这些 view 进不了 gFCFlattened，
 // 规则清掉后没人会把它恢复 → 退出点选统一 hidden=NO，交给扫描按规则重新接管。
@@ -2855,12 +2869,13 @@ static void FCRestoreZeroRecord(FCFlattenRecord *rec) {
     objc_setAssociatedObject(v, &kFCZeroRec, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-// v42：点选专用——把所有拦截临时全部还原，页面回到「没装插件」的原始样子。
+// v42/v74：点选/暂停专用——把自动拦截临时全部还原；
+// v74：保留用户已点选规则压住的大块，不再让已确认隐藏的广告复现。
 // 四张表一起清：用户规则塌陷(gFCFlattened) / 源头模板压0(gFCSourceZeroed) /
 // 源头坑位外壳(gFCShellZeroed) / 几何空壳(gFRotorZeroed)。
 // 存在意义（老大反馈「无法选择广告元素」的直接修法）：元素已经被自己挡掉了，
 // 视觉上是空白、hitTest 也够不着，点选必然只能点到外层容器 → 永远选不中。
-static void FCRestoreAllBlockedForPicking(void) {
+static void FCRestoreAllBlockedForPicking(BOOL includeUserRules) {
     NSMutableArray *tables = [NSMutableArray array];
     if (gFCFlattened) [tables addObject:gFCFlattened];
     if (gFCSourceZeroed) [tables addObject:gFCSourceZeroed];
@@ -2868,14 +2883,17 @@ static void FCRestoreAllBlockedForPicking(void) {
     if (gFRotorZeroed) [tables addObject:gFRotorZeroed];
     NSUInteger n = 0;
     for (NSMutableArray *tb in tables) {
+        NSMutableArray *gone = [NSMutableArray array];
         for (FCFlattenRecord *rec in [tb copy]) {
+            if (!includeUserRules && FCIsUserSelectedRule(rec.rule)) continue;
             @try {
                 FCRestoreZeroRecord(rec);
                 if (rec.view) rec.view.hidden = NO;   // 旧移除模式可能留了 hidden
                 n++;
             } @catch (NSException *e) { }
+            [gone addObject:rec];
         }
-        [tb removeAllObjects];
+        [tb removeObjectsInArray:gone];
     }
     if (gFCBlockedSeen) [gFCBlockedSeen removeAllObjects];
     gFCBlockedUnique = 0;
@@ -2944,8 +2962,8 @@ static void FCReapplyAllZeroFrames(void) {
     BOOL rezeroAll = NO;
     static NSUInteger sFCHeavyTick = 0;
     if ((++sFCHeavyTick % 8) == 1) rezeroAll = YES;
-    // v73：大块免压开启时，每轮统一把四张表中的大块记录「还原 + 移除」。
-    // 不再依赖进程级 sFCBigBlockRestored，也不存在「只移除不还原」的残留标记。
+    // v74：大块免压开启时，每轮统一把四张表中的「自动命中大块」还原 + 移除；
+    // 用户点选规则对应的大块保留压制，避免已选广告复现或退出点选后又闪出来。
     BOOL bigBlockOn = FCBigBlockPassOn();
     if (bigBlockOn) {
         NSMutableArray *tables = [NSMutableArray array];
@@ -2958,6 +2976,7 @@ static void FCReapplyAllZeroFrames(void) {
             NSMutableArray *gone = [NSMutableArray array];
             for (FCFlattenRecord *rec in [tb copy]) {
                 if (rec.originalFrame.size.height <= kFCBigBlockH) continue;
+                if (FCIsUserSelectedRule(rec.rule)) continue;
                 @try {
                     FCRestoreZeroRecord(rec);
                     if (rec.view) rec.view.hidden = NO;
@@ -3278,7 +3297,7 @@ static void FCApplyNativeRules(void) {
                 // v43：大块免压——超过阈值就不压，整枝也不再往下扫（否则压一堆小的同样留白）
                 {
                     CGRect tr = target ? [target convertRect:target.bounds toView:nil] : CGRectZero;
-                    if (FCShouldSkipBigBlockFor(tr, target)) {
+                    if (FCShouldSkipBigBlockFor(tr, target, hitRule)) {
                         FCLog(@"大块免压(规则): %@ %.0fpt > %.0f",
                               NSStringFromClass([target class]), tr.size.height, kFCBigBlockH);
                         continue;
@@ -3832,7 +3851,7 @@ static void FCZeroSourceRoot(UIView *root, NSString *tpl) {
     if (r.size.width < 1 || r.size.height < 1) return;   // 还没布局，交给下一轮
     // v43：大块免压——源头容器往往就是 135/155pt 的活动卡，压了必留一大片白
     // v45：能归零的表格行不算留白（FCRowZeroCapable），放行
-    if (FCShouldSkipBigBlockFor(r, root)) {
+    if (FCShouldSkipBigBlockFor(r, root, nil)) {
         FCLog(@"大块免压(源头): %@ %.0fpt", tpl, r.size.height);
         return;
     }
@@ -3939,7 +3958,7 @@ static void FCZeroBlockedCellShell(UIView *root) {
     CGFloat sw = [UIScreen mainScreen].bounds.size.width;
     if (r.size.width < sw * 0.75 || r.size.height < 80 || r.size.height > sh * 0.32) return;
     // v43：大块免压——外壳 cell 就是最终留白的那一层，压了直接换回等高的白
-    if (FCShouldSkipBigBlockFor(r, cell)) {
+    if (FCShouldSkipBigBlockFor(r, cell, nil)) {
         FCLog(@"大块免压(外壳): %@ %.0fpt", NSStringFromClass([cell class]), r.size.height);
         return;
     }
@@ -5688,7 +5707,7 @@ static void FCPickModeEnter(void) {
     // v42：进点选先把所有拦截还原、并冻结扫描——页面回到原始样子才点得到广告。
     // 旧行为下目标广告早被自己压成0，那一片是空白，点下去只能命中外层容器 → 「无法选择广告元素」。
     gFCPickFreeze = YES;
-    FCRestoreAllBlockedForPicking();
+    FCRestoreAllBlockedForPicking(NO);
     gFCBadgeFrameBeforePick = gFCBadgeFrame;
     gFCBadgeCollapsed = NO;
     CGRect s = gFCBadgeWindow.bounds;
@@ -5832,7 +5851,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v73"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v74"
                               message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5844,7 +5863,7 @@ static void FCShowActionMenu(void) {
                  handler:^(UIAlertAction *a){
                      gFCPaused = !gFCPaused;
                      if (gFCPaused) {
-                         FCRestoreAllBlockedForPicking();
+                         FCRestoreAllBlockedForPicking(YES);
                          FCShowBadgeMsg(@"已暂停拦截");
                      } else {
                          gFCBadgeCollapsed = NO;
@@ -6417,7 +6436,7 @@ __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
         // v73：构造期不做任何 hook / 协议注册 / 网络监听，降低启动风控误判。
-        FCLog(@"v73 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v74 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCEnableSystemHookIfNeeded();
