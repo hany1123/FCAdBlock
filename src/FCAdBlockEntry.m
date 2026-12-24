@@ -1,5 +1,12 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v74（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v75（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//
+//  v75 相对 v74（老大实测「清空全部规则+关闭内置运营规则，开启拦截仍隐藏搜索栏」）
+//    1. 搜索栏/导航栏硬保护：识别 UISearchBar/UISearchTextField/DX 搜索框及搜索栏容器，
+//       直接跳过整枝隐藏与源头压0；同时补齐 DX/淘宝自绘搜索框（无系统 UITextField 也会保护）。
+//    2. 新增「一键恢复页面」：清空规则、关闭内置规则、清所有压0/源头标记并还原被隐藏视图，
+//       再开拦截从干净状态开始，避免旧实例残留标记继续隐藏搜索栏。
+//    3. 关闭内置规则时同步清除源头/外壳/压0残留，保证开关立即生效。
 //
 //  v74 相对 v73（老大实测「点选时搜索条正常，退出点选后搜索条消失；
 //  已点选窗口在点选模式中复现，且部分点选窗口无法隐藏」）
@@ -1998,7 +2005,37 @@ static BOOL FCClassIsSearchChrome(NSString *cls) {
     if (!cls.length) return NO;
     NSString *u = cls.uppercaseString;
     return [u rangeOfString:@"SEARCH"].location != NSNotFound ||
-           [u rangeOfString:@"INPUTBAR"].location != NSNotFound;
+           [u rangeOfString:@"INPUTBAR"].location != NSNotFound ||
+           [u rangeOfString:@"SEARCHBAR"].location != NSNotFound ||
+           [u isEqualToString:@"TBSEARCHBOXVIEW"] ||
+           [u isEqualToString:@"TBSEARCHINPUTVIEW"] ||
+           [u isEqualToString:@"TBSEARCHFRAMEVIEW"];
+}
+
+// v75：单个 view 是否属于搜索栏 / 搜索输入框（含 DX / 淘宝自绘，不依赖系统 UITextField）。
+static BOOL FCViewIsSearchChrome(UIView *v) {
+    if (!v) return NO;
+    if ([v isKindOfClass:[UISearchBar class]] ||
+        [v isKindOfClass:NSClassFromString(@"UISearchTextField")]) return YES;
+    return FCClassIsSearchChrome(NSStringFromClass([v class]));
+}
+
+// v75：触点/视图矩形是否为顶部搜索栏区域（只在顶部 30% 屏内生效）。
+static BOOL FCRectIsSearchBarZone(CGRect r) {
+    CGFloat sh = [UIScreen mainScreen].bounds.size.height;
+    CGFloat sw = [UIScreen mainScreen].bounds.size.width;
+    return r.origin.y >= 0 && r.origin.y < sh * 0.30 &&
+           r.size.width >= sw * 0.60 && r.size.height >= 28 && r.size.height <= 120;
+}
+
+// v75：节点自身或任意祖先是搜索栏控件 → 整枝保护，禁止隐藏/压0/源头拦截。
+static BOOL FCViewInSearchBar(UIView *v) {
+    UIView *cur = v;
+    for (int d = 0; cur && d < 12; d++) {
+        if (FCViewIsSearchChrome(cur)) return YES;
+        cur = cur.superview;
+    }
+    return NO;
 }
 
 static void FCRefreshSearchRects(void) {
@@ -2017,7 +2054,7 @@ static void FCRefreshSearchRects(void) {
             BOOL isField = [v isKindOfClass:[UITextField class]] ||
                            (searchTF && [v isKindOfClass:searchTF]) ||
                            (searchBar && [v isKindOfClass:searchBar]);
-            BOOL isChrome = FCClassIsSearchChrome(NSStringFromClass([v class]));
+            BOOL isChrome = FCViewIsSearchChrome(v);
             if (isField && !v.hidden && v.alpha > 0.01) {
                 CGRect r = [v convertRect:v.bounds toView:nil];
                 // 只收屏幕上部 30% 的——搜索框保护只关心这一带，少收点省遍历
@@ -2025,10 +2062,9 @@ static void FCRefreshSearchRects(void) {
                     r.origin.y >= 0 && r.origin.y < [UIScreen mainScreen].bounds.size.height * 0.30)
                     [gFCSearchRects addObject:[NSValue valueWithCGRect:r]];
             }
-            if (isChrome && !v.hidden && v.alpha > 0.01) {
+            if (isChrome && !v.hidden && v.alpha > 0.01 && !FCViewInSearchBar(v.superview)) {
                 CGRect cr = [v convertRect:v.bounds toView:nil];
-                if (cr.size.width >= 120 && cr.size.height >= 24 && cr.size.height <= 120 &&
-                    cr.origin.y >= 0 && cr.origin.y < [UIScreen mainScreen].bounds.size.height * 0.30)
+                if (FCRectIsSearchBarZone(cr))
                     [gFCSearchRects addObject:[NSValue valueWithCGRect:cr]];
             }
             for (UIView *s in v.subviews) [q addObject:s];
@@ -2051,7 +2087,7 @@ static BOOL FCRectContainsSearchField(CGRect r) {
     return NO;
 }
 
-// v74：顶部几何保护区已废弃——顶部运营条同样可点选，搜索框由输入控件内容保护兜底。
+// v75：搜索栏走 FCViewInSearchBar 硬保护，不靠几何猜测；普通顶部运营条仍可点选。
 
 // v45：向上找「所在表格行」——我的淘宝/丰巢这类列表页，每个板块 = 一个 UITableViewCell
 // （真机坐标反查：目标外层是 UITableViewCellContentView → MTDinamicXCell，430x142）。
@@ -2921,6 +2957,45 @@ static void FCRestoreAllBlockedForPicking(BOOL includeUserRules) {
           (unsigned long)n, (unsigned long)cleared, (int)gFCPaused);
 }
 
+// v75：一键恢复页面——清空规则、关内置、清所有压0/源头标记与隐藏视图，
+// 再开拦截时从干净状态开始，解决旧实例残留标记导致「没规则仍隐藏搜索栏」。
+static void FCResetAllBlocking(void) {
+    FCSetUserRules(@[]);
+    FCPruneRuleMeta(@[]);
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:FCBuiltinOffKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    FCRestoreAllBlockedForPicking(YES);
+    for (UIWindow *w in FCAllWindows()) {
+        NSString *wc = NSStringFromClass([w class]);
+        if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] ||
+            [wc isEqualToString:@"FCDiagWindow"]) continue;
+        NSMutableArray<UIView *> *q = [NSMutableArray arrayWithObject:w];
+        NSUInteger idx = 0;
+        while (idx < q.count && idx < 1600) {
+            UIView *v = q[idx++];
+            if (v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) continue;
+            if (objc_getAssociatedObject(v, &kFCZeroRec) ||
+                objc_getAssociatedObject(v, &kFCBlockedRoot) ||
+                objc_getAssociatedObject(v, &kFCHeightZeroed)) {
+                @try {
+                    v.hidden = NO;
+                    objc_setAssociatedObject(v, &kFCZeroRec, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(v, &kFCBlockedRoot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    objc_setAssociatedObject(v, &kFCHeightZeroed, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                } @catch (NSException *e) { }
+            }
+            for (UIView *sub in v.subviews) [q addObject:sub];
+        }
+    }
+    if (gFCSourceZeroed) [gFCSourceZeroed removeAllObjects];
+    if (gFCShellZeroed) [gFCShellZeroed removeAllObjects];
+    if (gFRotorZeroed) [gFRotorZeroed removeAllObjects];
+    if (gFCFlattened) [gFCFlattened removeAllObjects];
+    if (gFCBlockedRoots) [gFCBlockedRoots removeAllObjects];
+    FCInjectWebViews(YES);
+    FCShowBadgeMsg(@"页面已恢复·规则已清空");
+}
+
 // v43：估算「被压掉的坑位高度合计」= 当前页面上留下了多少空白。
 // 用途：老大一眼看到代价。压一个 155pt 的运营位就是 155pt 白，规则越多白越大。
 // 去重口径：只累加「祖先没有压0记录」的节点，否则「源头容器 + 外层外壳」会算两遍。
@@ -3110,6 +3185,11 @@ static void FCApplyNativeRules(void) {
         while (idx < q.count && idx < 1400) {
             UIView *v = q[idx++];
             if (v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) continue;
+            // v75：搜索栏/输入框整枝硬保护——即使规则/内置残留，也绝不隐藏搜索栏。
+            if (FCViewInSearchBar(v)) {
+                for (UIView *sub in v.subviews) [q addObject:sub];
+                continue;
+            }
             NSString *vcls = NSStringFromClass([v class]);
             // v34：源头模板压0——hook 触发时容器可能还没布局，故在扫描阶段「有尺寸、在树里」时补压。
             // 判定逻辑封装在 FCZeroSourceRootIfBlocked（定义在 bridge/tpl 判定之后），内部幂等。
@@ -3847,8 +3927,12 @@ static BOOL FCTplIsBlocked(NSString *tpl) {
 // 只在扫描阶段「有尺寸、在树里」时调用——hook 触发时容器可能还没布局。
 static void FCZeroSourceRoot(UIView *root, NSString *tpl) {
     if (!root || !root.superview || !tpl.length) return;
+    // v75：搜索栏容器绝不从源头压0（清空规则+关内置后仍被隐藏的兜底硬闸）。
+    if (FCViewInSearchBar(root)) return;
     CGRect r = [root convertRect:root.bounds toView:nil];
     if (r.size.width < 1 || r.size.height < 1) return;   // 还没布局，交给下一轮
+    if (FCRectContainsSearchField(r)) return;
+    if (FCRectIsSearchBarZone(r) && FCClassIsSearchChrome(NSStringFromClass([root class]))) return;
     // v43：大块免压——源头容器往往就是 135/155pt 的活动卡，压了必留一大片白
     // v45：能归零的表格行不算留白（FCRowZeroCapable），放行
     if (FCShouldSkipBigBlockFor(r, root, nil)) {
@@ -5842,7 +5926,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv74%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv75%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5854,7 +5938,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv74 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv75 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5865,7 +5949,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v74"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v75"
                               message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -5940,6 +6024,8 @@ static void FCShowActionMenu(void) {
                      BOOL wasOn = FCBuiltinEnabled();
                       [[NSUserDefaults standardUserDefaults] setBool:!wasOn forKey:FCBuiltinOffKey];
                      [[NSUserDefaults standardUserDefaults] synchronize];
+                     // v75：关闭内置时同步清残留，立即还原被自动规则压住的内容。
+                     if (wasOn) FCRestoreAllBlockedForPicking(YES);
                      FCShowBadgeMsg(wasOn ? @"内置规则已关闭" : @"内置规则已开启");
                  }]];
     [ac addAction:[UIAlertAction actionWithTitle:FCNetInjectionEnabled() ? @"关闭网页注入" : @"开启网页注入"
@@ -5962,8 +6048,11 @@ static void FCShowActionMenu(void) {
                      FCSetUserRules(@[]);
                       FCPruneRuleMeta(@[]);
                      FCInjectWebViews(YES);
+                     FCRestoreAllBlockedForPicking(YES);
                      FCShowBadgeMsg(@"已清空规则");
                  }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"一键恢复页面" style:UIAlertActionStyleDestructive
+                 handler:^(UIAlertAction *a){ FCResetAllBlocking(); }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     if (ac.popoverPresentationController) ac.popoverPresentationController.sourceView = gFCBadgeBar;
     [top presentViewController:ac animated:YES completion:nil];
@@ -6303,6 +6392,11 @@ static void FCHookSetData(id self, SEL _cmd, id data) {
         if (gFCOrigSetData) ((void (*)(id, SEL, id))gFCOrigSetData)(self, _cmd, data);
         return;
     }
+    // v75：搜索栏源头不拦截；清空规则/关内置后才不会出现「规则空但搜索栏仍消失」。
+    if (FCViewInSearchBar((UIView *)self)) {
+        if (gFCOrigSetData) ((void (*)(id, SEL, id))gFCOrigSetData)(self, _cmd, data);
+        return;
+    }
     // v33：联动拦截——若本实例的 setTemplateItem 已命中 tpl:/内置模板并 return（模板没设），
     // 这里也必须 return，否则数据灌进一个没有模板的半初始化 DXRootView，反而可能异常渲染。
     if (objc_getAssociatedObject(self, &kFCBlockedRoot)) return;
@@ -6334,6 +6428,11 @@ static void FCHookSetTemplate(id self, SEL _cmd, id tpl) {
     // v30：setTemplateItem 的对象名最完整（含版本），优先刷进 bridge
     NSString *n = FCTplNameFromItem(tpl);
     if (n.length) FCTplBridgePut((UIView *)self, n);
+    // v75：搜索栏模板/数据一律放行，避免源头掐断渲染。
+    if (FCViewInSearchBar((UIView *)self)) {
+        if (gFCOrigSetTemplate) ((void (*)(id, SEL, id))gFCOrigSetTemplate)(self, _cmd, tpl);
+        return;
+    }
     // v42：暂停拦截期间不拦模板，照常交给 DX 渲染
     if (FCAutoBlockSuspended()) {
         if (gFCOrigSetTemplate) ((void (*)(id, SEL, id))gFCOrigSetTemplate)(self, _cmd, tpl);
@@ -6450,7 +6549,7 @@ __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
         // v73：构造期不做任何 hook / 协议注册 / 网络监听，降低启动风控误判。
-        FCLog(@"v74 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v75 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCEnableSystemHookIfNeeded();
