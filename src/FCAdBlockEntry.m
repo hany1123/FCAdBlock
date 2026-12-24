@@ -608,6 +608,7 @@ static void FCPickConfirmDismiss(void);
 static void FCPreviewSetTarget(UIView *target, BOOL hidden);
 static void FCPreviewClear(void);
 static void FCShowActionMenu(void);
+static void FCEnsureBadgeWindow(void);
 static void FCShowRulePanel(void);
 static void FCHidePanel(void);
 static void FCCloseRulePanelAndCommit(BOOL commit);
@@ -624,6 +625,7 @@ static UIView *FCCardShellForHide(UIView *hit);   // v25：隐藏时找整块卡
 static UIView *FCCardContainerFrom(UIView *hit, BOOL allowWideMatch);  // v72：最小完整广告窗口/卡片查找
 static UIWindow *FCPickWindowAtPoint(CGPoint screenP);                // v72：按 iOS 窗口层级找最上层业务窗口
 static UIView *FCHitViewInWindow(UIWindow *w, CGPoint screenP);       // v72：UIKit hitTest 同序的逆序命中
+static UIView *FCHitRecursive(UIView *v, UIWindow *window, CGPoint windowPoint, NSUInteger depth);
 static BOOL FCEnclosingRowIsOverreach(UIView *card, UIView *rowItem);  // v72：防点选扩张误杀
 static NSString *FCShortClassName(NSString *c);  // v72：前置声明，供危险 path: 规则判定使用
 static void FCRemoveEmptyShellIfNeeded(UIView *removedFrom, NSString *rule);  // v26：空壳父容器清理
@@ -3474,25 +3476,29 @@ static BOOL FCWindowIsPickable(UIWindow *w) {
 static UIView *FCHitViewInWindow(UIWindow *w, CGPoint screenP) {
     CGPoint wp = [w convertPoint:screenP fromWindow:nil];
     if (!CGRectContainsPoint(w.bounds, wp)) return nil;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
-    while (stack.count) {
-        UIView *v = stack.lastObject;
-        [stack removeLastObject];
-        if (v.hidden || v.alpha < 0.05 ||
-            v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) continue;
-        NSString *vc = NSStringFromClass([v class]);
-        if ([vc isEqualToString:@"UILayoutContainerView"] ||
-            [vc rangeOfString:@"UITransitionView"].location != NSNotFound) continue;
-        CGPoint lp = [v convertPoint:wp fromView:w];
-        if (!CGRectContainsPoint(v.bounds, lp)) continue;
-        // 与 UIKit hitTest 一致：subviews 逆序（前 → 后）压栈，先检查最上层兄弟。
-        for (UIView *sub in [v.subviews reverseObjectEnumerator]) [stack addObject:sub];
-        // 文字/图片虽然 userInteractionEnabled=NO，但它们是广告的真实叶节点，允许命中。
-        if (v != w && !v.userInteractionEnabled &&
-            !([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIImageView class]])) continue;
-        return v;
+    // v72：严格按 UIKit -[UIView hitTest:withEvent:] 的递归顺序：
+    // subviews 逆序（前→后）先查最上层兄弟，命中后再下钻它的子视图，直到叶子才返回。
+    // v71 用栈遍历且一进循环就 return，在根容器就提前退出 → 报「未命中元素」。
+    return FCHitRecursive(w, w, wp, 0);
+}
+
+static UIView *FCHitRecursive(UIView *v, UIWindow *window, CGPoint windowPoint, NSUInteger depth) {
+    if (!v || depth > 80) return nil;
+    if (v.hidden || v.alpha < 0.05 ||
+        v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) return nil;
+    NSString *vc = NSStringFromClass([v class]);
+    if ([vc isEqualToString:@"UILayoutContainerView"] ||
+        [vc rangeOfString:@"UITransitionView"].location != NSNotFound) return nil;
+    CGPoint lp = [v convertPoint:windowPoint fromView:window];
+    if (!CGRectContainsPoint(v.bounds, lp)) return nil;
+    for (UIView *sub in [v.subviews reverseObjectEnumerator]) {
+        UIView *hit = FCHitRecursive(sub, window, windowPoint, depth + 1);
+        if (hit) return hit;
     }
-    return nil;
+    // 文字/图片虽然 userInteractionEnabled=NO，但它们是广告的真实叶节点，允许命中。
+    if (v != window && !v.userInteractionEnabled &&
+        !([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIImageView class]])) return nil;
+    return v;
 }
 
 static UIWindow *FCPickWindowAtPoint(CGPoint screenP) {
