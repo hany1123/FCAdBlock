@@ -1,4 +1,4 @@
-# FCAdBlock —— 通用去广告插件 v71（丰巢 HiveConsumer + 淘宝 Taobao4iPhone + 通用 App；运行时不依赖其它 tweak）
+# FCAdBlock —— 通用去广告插件 v72（丰巢 HiveConsumer + 淘宝 Taobao4iPhone + 通用 App；运行时不依赖其它 tweak）
 # 编译：make package          直接生成 Deep 档（默认 FC_VARIANT=deep）
 # 如需 Pure 零 hook 对照版：FC_VARIANT=pure make package
 # 巨魔注入用 .theos/obj/FCAdBlock.dylib
@@ -18,7 +18,7 @@ FCAdBlock_CFLAGS = -fobjc-arc \
                    -DFC_SHOW_BADGE=1
 FCAdBlock_LDFLAGS = -Wl,-undefined,dynamic_lookup
 
-# v71：手机端直接编译默认即 Deep 档；FC_VARIANT=pure 时才编译零 hook 对照版
+# v72：手机端直接编译默认即 Deep 档；FC_VARIANT=pure 时才编译零 hook 对照版
 ifneq ($(FC_VARIANT),pure)
 FCAdBlock_CFLAGS += -DFC_DEEP_HOOKS=1
 endif
