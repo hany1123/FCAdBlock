@@ -1,5 +1,14 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v75（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v76（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//
+//  v76 相对 v75（老大实测「一键恢复后搜索框出来了，但下面拦截位置仍有白框」）
+//    1. FCZeroDXHeightSpec 置0前安全保存 originalHeightSpec，恢复时写回并触发布局，
+//       解决一键恢复/删规则后 DX 槽位仍为 0 高度留下的空白框。
+//    2. 新增 FCResetAllRowMarks：一键恢复时清空行高/集合项归零登记并 reloadData，
+//       避免行高仍被 trampoline 压成 0 或留白。
+//    3. FCRestoreZeroRecord 同步清 kFCBlockedRoot 并恢复 DX 高度规格。
+//    4. 修复丰巢「未命中元素」：点选递归不再整枝剪掉 UILayoutContainerView/UITransitionView，
+//       且高层空窗口未命中时继续向下一层业务窗口查找。
 //
 //  v75 相对 v74（老大实测「清空全部规则+关闭内置运营规则，开启拦截仍隐藏搜索栏」）
 //    1. 搜索栏/导航栏硬保护：识别 UISearchBar/UISearchTextField/DX 搜索框及搜索栏容器，
@@ -662,12 +671,14 @@ static void FCPruneBlockedCellShells(void);                  // v37：外壳 cel
 static void FCZeroRotorCellIfEmpty(UIView *cell);            // v38：满宽矮轮播空壳 cell → 压0（不依赖源头痕迹）
 static void FCPruneRotorCells(void);                         // v38：轮播空壳自愈——内部出现正常文字即还原
 static void FCZeroDXHeightSpec(UIView *root);                 // v40：把被拦 root 的 DX 高度规格置0（真减高度）
+static void FCRestoreDXHeightSpec(UIView *root);              // v76：恢复被置0的 DX 高度规格
 static void FCEnqueueRelayout(UIView *v);                     // v41：重排只入队（弱引用），绝不在 cell 配置期同步重排
 static void FCPerformPendingRelayout(void);                   // v41：扫描 tick 里统一执行入队的重排
 static NSUInteger FCCellLiveTextCount(UIView *v, int depth);  // v45：前向声明（压0 目标升级到整行时要用）
 static void FCMarkRowZero(UIView *cell);                      // v45：把所在表格行登记为高度 0（Deep 才有实现）
 static void FCPruneRowMarks(void);                            // v45：每轮校验行号归属，防止压错正常行
 static void FCUnmarkRowZero(UIView *cell);                     // v46：撤销行高归零登记（规则被删/记录还原时）
+static void FCResetAllRowMarks(void);                         // v76：一键恢复时清空所有行高/集合项归零登记
 static void FCMarkCollectionItem(UIView *cell);                // v49：集合视图 cell 登记（Deep 才有实现）
 static NSString *FCTemplateNameOfView(UIView *v);              // v50：pos 规则自动升级 tpl 要用（定义在后面）
 
@@ -1920,6 +1931,7 @@ static char kFCZeroRec;   // v32：view → FCFlattenRecord（压0标记，扫�
 static char kFCBlockedRoot;
 // v40：高度规格已归零标记——每个 root 只做一次，避免每轮反复写属性触发重排抖动。
 static char kFCHeightZeroed;
+static char kFCHeightOrigSpec;
 static NSUInteger gFCZeroApplied = 0;  // v32：累计压制次数（诊断可见）
 // v40：高度归零结果计数（诊断可见：成功/非NSNumber跳过/无spec）
 static NSUInteger gFCHeightZeroOK = 0;
@@ -2815,6 +2827,23 @@ static void FCPruneRowMarks(void) {
     }
     for (UIView *tv in deadTables) [gFCRowMarks removeObjectForKey:tv];
 }
+
+// v76：一键恢复/暂停时清空所有行高与集合项归零登记，并让宿主列表重新取高度。
+static void FCResetAllRowMarks(void) {
+    if (gFCRowMarks.count) {
+        for (UIView *host in [gFCRowMarks.keyEnumerator allObjects]) {
+            @try {
+                if ([host isKindOfClass:[UITableView class]])
+                    [(UITableView *)host reloadData];
+                else if ([host isKindOfClass:[UICollectionView class]])
+                    [(UICollectionView *)host reloadData];
+                [host setNeedsLayout];
+            } @catch (NSException *e) { }
+        }
+        [gFCRowMarks removeAllObjects];
+    }
+    if (gFCRowZeroCells.count) [gFCRowZeroCells removeAllObjects];
+}
 #else
 // Pure 档：零 hook，没有行高归零能力（FCRowZeroCapable 恒 NO），清理也就是空操作。
 // v45：FCMarkRowZero 也必须有定义——只在前向声明区出现、定义落在 #ifdef 内，
@@ -2823,12 +2852,12 @@ static void FCPruneRowMarks(void) { }
 static void FCMarkRowZero(UIView *cell) { (void)cell; }
 static void FCUnmarkRowZero(UIView *cell) { (void)cell; }
 static void FCMarkCollectionItem(UIView *cell) { (void)cell; }
+static void FCResetAllRowMarks(void) { }
 #endif
 
-// v40：把被拦 DXRootView 的高度规格（originalHeightSpec）置 0。
-// v41：**只写不读**。v40 用 valueForKey: 读回旧值 → 在半初始化/已释放的 DX 对象上
-// 会把垃圾指针当对象 retain（正是这次闪退的崩溃点）。写 0 不需要读旧值，直接调 setter。
-// 另外只碰「自己实现了该 setter」的对象；没有就跳过计数，绝不 KVC 兜底。
+// v40/v76：把被拦 DXRootView 的高度规格（originalHeightSpec）置 0，并安全保存旧规格。
+// v76：只通过方法签名校验后的 getter 读取旧值，不用 KVC；没有 getter 时记录 NSNull，
+// 恢复阶段用 nil 清除高度覆盖，避免一键恢复后仍留下 0 高度白框。
 static void FCZeroDXHeightSpec(UIView *root) {
     if (!root) return;
     if (objc_getAssociatedObject(root, &kFCHeightZeroed)) return;   // 每个 root 只做一次
@@ -2840,6 +2869,18 @@ static void FCZeroDXHeightSpec(UIView *root) {
         gFCHeightZeroSkip++;
         return;
     }
+    id origSpec = [NSNull null];
+    SEL getter = @selector(originalHeightSpec);
+    if (root.window && [root respondsToSelector:getter]) {
+        NSMethodSignature *gsig = [root methodSignatureForSelector:getter];
+        if (gsig && gsig.numberOfArguments == 2 && [gsig methodReturnType][0] == '@') {
+            @try {
+                id v = ((id (*)(id, SEL))objc_msgSend)(root, getter);
+                if (v) origSpec = v;
+            } @catch (NSException *e) { }
+        }
+    }
+    objc_setAssociatedObject(root, &kFCHeightOrigSpec, origSpec, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(root, &kFCHeightZeroed, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     @try {
         ((void (*)(id, SEL, id))objc_msgSend)(root, setter, @0);
@@ -2850,6 +2891,26 @@ static void FCZeroDXHeightSpec(UIView *root) {
         return;
     }
     FCEnqueueRelayout(root);
+}
+
+// v76：恢复被 FCZeroDXHeightSpec 置 0 的 DX 高度规格（规则删除/一键恢复/暂停时调用）。
+static void FCRestoreDXHeightSpec(UIView *root) {
+    if (!root) return;
+    BOOL hadZero = objc_getAssociatedObject(root, &kFCHeightZeroed) != nil;
+    id origSpec = objc_getAssociatedObject(root, &kFCHeightOrigSpec);
+    SEL setter = @selector(setOriginalHeightSpec:);
+    if (hadZero && [root respondsToSelector:setter]) {
+        NSMethodSignature *sig = [root methodSignatureForSelector:setter];
+        if (sig && sig.numberOfArguments >= 3 && [sig getArgumentTypeAtIndex:2][0] == '@') {
+            id restore = (origSpec == (id)[NSNull null]) ? nil : origSpec;
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(root, setter, restore);
+            } @catch (NSException *e) { }
+        }
+    }
+    objc_setAssociatedObject(root, &kFCHeightZeroed, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(root, &kFCHeightOrigSpec, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (hadZero) FCEnqueueRelayout(root);
 }
 
 // v32：规则是否仍匹配这条记录（与 FCRestoreFlattenedIfNeeded 同口径）
@@ -2903,6 +2964,8 @@ static void FCRestoreZeroRecord(FCFlattenRecord *rec) {
     v.alpha = rec.originalAlpha;
     v.clipsToBounds = rec.originalClips;
     objc_setAssociatedObject(v, &kFCZeroRec, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(v, &kFCBlockedRoot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    FCRestoreDXHeightSpec(v);
 }
 
 // v42/v74：点选/暂停专用——把自动拦截临时全部还原；
@@ -2931,6 +2994,9 @@ static void FCRestoreAllBlockedForPicking(BOOL includeUserRules) {
         }
         [tb removeObjectsInArray:gone];
     }
+    // v76：真正恢复页面（暂停/清规则/关内置）时，行高与集合项归零登记也必须一起撤销，
+    // 否则 cell 仍被 trampoline 算成 0 高或保留空白槽位。
+    if (includeUserRules) FCResetAllRowMarks();
     if (gFCBlockedSeen) [gFCBlockedSeen removeAllObjects];
     gFCBlockedUnique = 0;
     // v60：恢复自动关闭时隐藏的开屏/弹窗浮层
@@ -2965,6 +3031,7 @@ static void FCResetAllBlocking(void) {
     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:FCBuiltinOffKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     FCRestoreAllBlockedForPicking(YES);
+    FCResetAllRowMarks();
     for (UIWindow *w in FCAllWindows()) {
         NSString *wc = NSStringFromClass([w class]);
         if ([wc isEqualToString:@"FCBadgeWindow"] || [wc isEqualToString:@"FCPanelWindow"] ||
@@ -2981,7 +3048,7 @@ static void FCResetAllBlocking(void) {
                     v.hidden = NO;
                     objc_setAssociatedObject(v, &kFCZeroRec, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     objc_setAssociatedObject(v, &kFCBlockedRoot, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    objc_setAssociatedObject(v, &kFCHeightZeroed, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    FCRestoreDXHeightSpec(v);
                 } @catch (NSException *e) { }
             }
             for (UIView *sub in v.subviews) [q addObject:sub];
@@ -3570,17 +3637,24 @@ static UIView *FCHitRecursive(UIView *v, UIWindow *window, CGPoint windowPoint, 
     if (v.hidden || v.alpha < 0.05 ||
         v.tag == 9527 || v.tag == 9528 || v.tag == 9529 || v.tag == 9530) return nil;
     NSString *vc = NSStringFromClass([v class]);
-    if ([vc isEqualToString:@"UILayoutContainerView"] ||
-        [vc rangeOfString:@"UITransitionView"].location != NSNotFound) return nil;
+    // v76：系统容器只禁止「返回自身」，绝不能剪掉子树——丰巢根视图就是 UILayoutContainerView，
+    // 旧代码整枝剪掉会直接报「未命中元素」。
+    BOOL skipSelf = ([vc isEqualToString:@"UILayoutContainerView"] ||
+                     [vc rangeOfString:@"UITransitionView"].location != NSNotFound);
     CGPoint lp = [v convertPoint:windowPoint fromView:window];
     if (!CGRectContainsPoint(v.bounds, lp)) return nil;
     for (UIView *sub in [v.subviews reverseObjectEnumerator]) {
         UIView *hit = FCHitRecursive(sub, window, windowPoint, depth + 1);
         if (hit) return hit;
     }
+    if (skipSelf) return nil;
     // 文字/图片虽然 userInteractionEnabled=NO，但它们是广告的真实叶节点，允许命中。
     if (v != window && !v.userInteractionEnabled &&
-        !([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIImageView class]])) return nil;
+        !([v isKindOfClass:[UILabel class]] || [v isKindOfClass:[UIImageView class]])) {
+        // 宿主自定义视图即使关闭交互也可能是广告内容（DX/Flutter/RN 常用），
+        // 只有系统私有容器才拒绝作为叶节点返回。
+        if ([vc hasPrefix:@"UI"] || [vc hasPrefix:@"_UI"] || [vc hasPrefix:@"NS"]) return nil;
+    }
     return v;
 }
 
@@ -3595,10 +3669,18 @@ static UIWindow *FCPickWindowAtPoint(CGPoint screenP) {
 }
 
 static UIView *FCHitViewAtPoint(CGPoint p) {
-    UIWindow *topWindow = FCPickWindowAtPoint(p);
-    if (!topWindow) return nil;
-    UIView *found = FCHitViewInWindow(topWindow, p);
-    if (!found || found == topWindow) return nil;
+    // v76：逐窗口向下尝试，空壳/透明高层窗口没有命中时继续找下面的业务窗口，
+    // 不再因为最上层窗口 hitTest 返回 nil 就报「未命中元素」。
+    UIWindow *topWindow = nil;
+    UIView *found = nil;
+    for (UIWindow *w in FCAllWindows()) {
+        if (!FCWindowIsPickable(w)) continue;
+        CGPoint wp = [w convertPoint:p fromWindow:nil];
+        if (!CGRectContainsPoint(w.bounds, wp)) continue;
+        UIView *f = FCHitViewInWindow(w, p);
+        if (f && f != w) { topWindow = w; found = f; break; }
+    }
+    if (!found) return nil;
     // v24：穿透空壳 WKWebView——真机淘宝满屏 WKWebView(frame 0,0 430x932, DOM空)的内部
     // WKScrollView 会盖住真正的 DX 运营位，导致点选判成 H5、JS 拾取失败、降级又被 webInternal
     // 拦死。若 hit 在 WK 内部，收集同坐标下所有深层 view，优先取引擎为 DX/RN/Flutter 的宿主
@@ -5926,7 +6008,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv75%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv76%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5938,7 +6020,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv75 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv76 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
@@ -5949,7 +6031,7 @@ static void FCShowActionMenu(void) {
     UIViewController *top = FCTopViewController();
     if (!top) top = FCHostTopVC();   // v23：黑屏/异常时 keyWindow 取不到，遍历宿主 window 兜底
     if (!top) { FCShowBadgeMsg(@"无顶层页面"); return; }
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v75"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"FCAdBlock v76"
                               message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     [ac addAction:[UIAlertAction actionWithTitle:@"点选广告元素" style:UIAlertActionStyleDefault
                  handler:^(UIAlertAction *a){ FCPickModeEnter(); }]];
@@ -6549,7 +6631,7 @@ __attribute__((constructor))
 static void FCAdBlockInit(void) {
     @autoreleasepool {
         // v73：构造期不做任何 hook / 协议注册 / 网络监听，降低启动风控误判。
-        FCLog(@"v75 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
+        FCLog(@"v76 载入，Bundle=%@ 包=%ld(0通用/1丰巢/2淘宝)",
               [[NSBundle mainBundle] bundleIdentifier], (long)FCPackForCurrentApp());
         gFCAttempts = [NSMapTable weakToStrongObjectsMapTable];
         FCEnableSystemHookIfNeeded();
