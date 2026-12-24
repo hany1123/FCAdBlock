@@ -1,5 +1,12 @@
 //
-//  FCAdBlockEntry.m —— 通用去广告插件 v73（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//  FCAdBlockEntry.m —— 通用去广告插件 v74（任意 App 通用 + 进程内网络抓包/重写/拦截）
+//
+//  v74 相对 v73（老大实测「点选时搜索条正常，退出点选后搜索条消失」）
+//    1. 恢复搜索框内容保护：FCRectContainsSearchField 从「任意相交」收紧为「候选矩形包含
+//       输入控件中心」，避免误保护相邻运营位；FCRefreshSearchRects 同时收集搜索条容器外框。
+//    2. 点选入口拒绝覆盖搜索框的卡片，防止把搜索条存成规则。
+//    3. 放宽 FCSanitizeUserRules 对满宽 pos: 的误删，只清超过 45% 屏高的大块，
+//       保留淘宝满宽运营位（如 430x142）这类可正常点选的 pos: 规则。
 //
 //  v73 相对 v72（第二轮代码审查）
 //    1. 大块免压：去掉进程级 sFCBigBlockRestored，改为每轮统一「还原 + 移除」所有大块记录；
@@ -917,7 +924,9 @@ static void FCSanitizeUserRules(void) {
             if (p.count == 4) {
                 CGFloat w = [p[2] doubleValue], h = [p[3] doubleValue];
                 CGFloat y = [p[1] doubleValue];
-                if (w >= 0.95 || h > 0.45 || y + h > 1.05) bad = YES;
+                // v74：满宽运营位（430x142）是正常可点选广告，不能仅因满宽就清掉；
+                // 搜索条由 FCRectContainsSearchField 内容保护兜底，这里只清超大块。
+                if (h > 0.45 || y + h > 1.05) bad = YES;
             }
         }
         if (!bad && ![r hasPrefix:@"@@"] &&
@@ -1977,8 +1986,17 @@ static void FCEnableSystemHookIfNeeded(void) { }
 // 「关注/推荐/超级88/穿搭」频道栏 430x86 和「本月已省5.0元/会员中心/88VIP」会员卡 430x184
 // 都是满宽、都靠上、都够矮，全被判成导航栏保护掉了，老大点都点不掉。
 // 唯一可靠的硬区别是**里面有没有输入控件**：导航/搜索条有，运营条没有。
+// v74：同时收集搜索条容器外框，解决「外层容器包住 UITextField、但只有外层命中规则」；
+// 保护判定由「任意相交」变为「候选矩形包含搜索框中心」，避免误保护相邻运营位。
 static NSMutableArray<NSValue *> *gFCSearchRects = nil;
 static NSUInteger gFCSearchRectCount = 0;   // 诊断显示用
+
+static BOOL FCClassIsSearchChrome(NSString *cls) {
+    if (!cls.length) return NO;
+    NSString *u = cls.uppercaseString;
+    return [u rangeOfString:@"SEARCH"].location != NSNotFound ||
+           [u rangeOfString:@"INPUTBAR"].location != NSNotFound;
+}
 
 static void FCRefreshSearchRects(void) {
     if (!gFCSearchRects) gFCSearchRects = [NSMutableArray array];
@@ -1996,12 +2014,19 @@ static void FCRefreshSearchRects(void) {
             BOOL isField = [v isKindOfClass:[UITextField class]] ||
                            (searchTF && [v isKindOfClass:searchTF]) ||
                            (searchBar && [v isKindOfClass:searchBar]);
+            BOOL isChrome = FCClassIsSearchChrome(NSStringFromClass([v class]));
             if (isField && !v.hidden && v.alpha > 0.01) {
                 CGRect r = [v convertRect:v.bounds toView:nil];
                 // 只收屏幕上部 30% 的——搜索框保护只关心这一带，少收点省遍历
                 if (r.size.width >= 20 && r.size.height >= 8 &&
                     r.origin.y >= 0 && r.origin.y < [UIScreen mainScreen].bounds.size.height * 0.30)
                     [gFCSearchRects addObject:[NSValue valueWithCGRect:r]];
+            }
+            if (isChrome && !v.hidden && v.alpha > 0.01) {
+                CGRect cr = [v convertRect:v.bounds toView:nil];
+                if (cr.size.width >= 120 && cr.size.height >= 24 && cr.size.height <= 120 &&
+                    cr.origin.y >= 0 && cr.origin.y < [UIScreen mainScreen].bounds.size.height * 0.30)
+                    [gFCSearchRects addObject:[NSValue valueWithCGRect:cr]];
             }
             for (UIView *s in v.subviews) [q addObject:s];
         }
@@ -2016,12 +2041,14 @@ static BOOL FCRectContainsSearchField(CGRect r) {
     if (!gFCSearchRects.count) return NO;
     if (r.size.width < 1 || r.size.height < 1) return NO;
     for (NSValue *v in gFCSearchRects) {
-        if (CGRectIntersectsRect(r, v.CGRectValue)) return YES;
+        CGRect f = v.CGRectValue;
+        CGPoint center = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        if (CGRectContainsPoint(r, center)) return YES;
     }
     return NO;
 }
 
-// v73：顶部保护区已废弃——用户明确要求顶部运营条也可点选，搜索框由 FCRectContainsSearchField 保护。
+// v74：顶部几何保护区已废弃——顶部运营条同样可点选，搜索框由输入控件内容保护兜底。
 
 // v45：向上找「所在表格行」——我的淘宝/丰巢这类列表页，每个板块 = 一个 UITableViewCell
 // （真机坐标反查：目标外层是 UITableViewCellContentView → MTDinamicXCell，430x142）。
@@ -4163,8 +4190,12 @@ static void FCPickNative(UIView *hit, CGPoint screenP, NSString *fallbackHint) {
     UIView *previewCard = FCCardContainerFrom(hit, YES);
     if (!previewCard) previewCard = hit;
     CGRect pr = [previewCard convertRect:previewCard.bounds toView:nil];
-    // v73：导航区保护已取消——顶部运营条同样进入确认与预览流程。
-    (void)pr;
+    // v74：搜索框不做隐藏/预览，也不写入规则；普通顶部运营条仍可正常点选。
+    FCRefreshSearchRects();
+    if (FCRectContainsSearchField(pr)) {
+        FCShowBadgeMsg(@"搜索框不可隐藏");
+        return;
+    }
     NSString *previewText = FCPickRuleText(previewCard);
     if (previewText.length > 36)
         previewText = [[previewText substringToIndex:36] stringByAppendingString:@"…"];
@@ -5778,7 +5809,7 @@ static void FCUpdateBadge(void) {
     NSString *sys = @"";
 #endif
     gFCBadgeLabel.text = [NSString stringWithFormat:
-        @"FCv73%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
+        @"FCv74%@ 规则%lu 白%.0fpt%@%@ | 点我操作 | %@",
         gFCPaused ? @"(暂停)" : @"",
         (unsigned long)FCUserRules().count, whiteH, big, sys, top];
     gFCBadgeBar.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
@@ -5790,7 +5821,7 @@ static void FCShowBadgeMsg(NSString *msg) {
         gFCBadgeCollapsed = NO;
         [gFCBadgeWindow expandBadgeFrame];
     }
-    gFCBadgeLabel.text = [@"FCv73 " stringByAppendingString:msg];
+    gFCBadgeLabel.text = [@"FCv74 " stringByAppendingString:msg];
     gFCBadgeBar.backgroundColor = [[UIColor colorWithRed:0.1 green:0.5 blue:0.2 alpha:0.85] colorWithAlphaComponent:0.85];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ FCUpdateBadge(); });
